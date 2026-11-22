@@ -10,6 +10,8 @@
   5. executor  — 전량 체결 · 부분 체결 → 취소 확인 → 재주문 · 3회 후 포기 · 미확인 체결을 가정하지 않음
                  (09-30 재현) · 매도 대금 반영 후 매수 재계산 · KisApiError 시 intent 유지
   6. 가드      — 시각 창 · 휴장일 · 주문가 ±5%
+  7. 입금      — 슬리브 현금 · 이력 · 시간가중 수익률 · 구버전 원장 · CLI 거부 조건(대조 불일치 · intent ·
+                 평가 단가 없음 · 주문가능현금 초과 · 0 이하) · 같은 달 완료 후 안내
 
 실행: `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m scripts._test_rebalance`
 """
@@ -619,6 +621,110 @@ snap_b.ledger = done
 with patch.object(ex, "is_open_day", lambda d, **k: True):
     bl = ex.blockers(snap_b, NOW, for_execute=True)
 check("같은 달 완료 → 실행 차단", any("이미 완료" in b for b in bl), f"{bl}")
+
+# ── 7. 입금 ───────────────────────────────────────────────────────────────────
+print("── 7. 입금 ──")
+from scripts import rebalance as cli
+from core.rebalance.planner import mark_price, unpriced, valuation
+
+check("평가 단가: 매수호가 → 직전 종가 → 0", mark_price(Quote(101, 100, 99)) == 100 and mark_price(Quote(0, 0, 99)) == 99
+      and mark_price(None) == 0.0)
+check("평가액 = 현금 + Σ 보유 × 평가 단가", valuation({"069500": 10}, 5_000, {"069500": Quote(101, 100, 99)}) == 6_000)
+check("평가 단가 없는 보유 감지", unpriced({"069500": 10, "133690": 0}, {"069500": None}) == ["069500"])
+
+L = lg.new_ledger(3_000_000, rs.IVOL_TREND)
+check("새 원장 deposits = [] · 총 투입 = 시작 자금", L["deposits"] == [] and lg.total_contributed(L) == 3_000_000)
+check("입금 없으면 TWR = 평가액 / 시작 자금 − 1", abs(lg.time_weighted_return(L, 3_300_000) - 0.10) < 1e-12)
+t_dep = datetime(2027, 1, 4, 9, 40)
+L_d = lg.deposit(L, 500_000, 3_300_000, now=t_dep)
+check("입금 → 슬리브 현금 증가 · 이력", L_d["cash"] == 3_500_000 and L_d["deposits"] == [
+    {"date": "2027-01-04", "at": "2027-01-04T09:40:00", "amount": 500_000.0, "equity_before": 3_300_000.0}])
+check("입금 → 총 투입 350만 · 입력 원장 불변", lg.total_contributed(L_d) == 3_500_000 and L["cash"] == 3_000_000
+      and L["deposits"] == [])
+# 300만 → +10% (330만) → 50만 입금 (380만) → +10% (418만): TWR 21% · 단순 (418−350)/350 = 19.4%
+check("TWR = 구간 수익률의 곱 (1.1 × 1.1 − 1 = 21%)", abs(lg.time_weighted_return(L_d, 4_180_000) - 0.21) < 1e-12,
+      f"{lg.time_weighted_return(L_d, 4_180_000) * 100:.4f}%")
+check("입금액은 수익으로 세지 않는다 (입금 직후 TWR = 직전까지 수익)",
+      abs(lg.time_weighted_return(L_d, 3_800_000) - 0.10) < 1e-12)
+L_d2 = lg.deposit(L_d, 200_000, 3_610_000, now=t_dep + timedelta(days=31))   # 380만 → -5% → 20만 입금
+check("두 번 입금 TWR (1.1 × 0.95 × 1.02 − 1)", abs(lg.time_weighted_return(L_d2, 3_810_000 * 1.02)
+                                              - (1.1 * 0.95 * 1.02 - 1)) < 1e-12)
+for bad in (0, -1):
+    try:
+        lg.deposit(L, bad, 3e6)
+        check(f"입금액 {bad} → ValueError", False)
+    except ValueError:
+        check(f"입금액 {bad} → ValueError", True)
+old = {k: v for k, v in L.items() if k != "deposits"}       # deposits 키 없는 구버전 원장
+check("구버전 원장(deposits 없음) 호환", lg.total_contributed(old) == 3_000_000
+      and lg.deposit(old, 1, 3e6)["deposits"][0]["amount"] == 1.0)
+
+
+def run_deposit(ledger, amount, *, orderable=10 ** 9, diffs=(), intent_status="none", quotes=None,
+                today=date(2027, 1, 4)):
+    d = tempfile.mkdtemp(prefix="rebal_dep_")
+    path_ = os.path.join(d, "rebalance.json")
+    lg.save(ledger, path_)
+    snap_ = ex.Snapshot(today, ledger, {}, intent_status, list(diffs),
+                        quotes=quotes if quotes is not None else {c: Quote(p + 5, p - 5, p) for c, p in PRICES.items()})
+    calls = {"orderable": 0}
+
+    def orderable_cash(*a, **k):
+        calls["orderable"] += 1
+        return {"주문가능현금": orderable}
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(ex, "prepare", lambda *a, **k: snap_))
+        stack.enter_context(patch.object(api, "get_orderable_cash", orderable_cash))
+        stack.enter_context(patch.object(lg, "LOCK_FILE", os.path.join(d, ".lock")))
+        stack.enter_context(patch.object(cli, "log", lambda m: None))
+        stack.enter_context(patch.object(cli, "date", type("D", (), {"today": staticmethod(lambda: today)})))
+        stack.enter_context(patch("builtins.print", lambda *a, **k: None))
+        rc = cli.main(["--ledger", path_, "deposit", "--amount", str(amount)])
+    return rc, lg.load(path_), calls
+
+
+# 12월 실행 후 상태: 국채 16주 + 단기채 11주 + 현금 2,030원 (시작 300만)
+L_dec = lg.new_ledger(3_000_000, rs.IVOL_TREND)
+L_dec = lg.apply_fill(L_dec, CODE["B"], "buy", 16, 1_752_000.0)
+L_dec = lg.apply_fill(L_dec, CODE["C"], "buy", 11, 1_245_970.0)
+rc, saved, _ = run_deposit(L_dec, 500_000)
+eq_dec = 2_030 + 16 * (PRICES[CODE["B"]] - 5) + 11 * (PRICES[CODE["C"]] - 5)
+check("CLI 입금 성공 → 원장 저장", rc == 0 and saved["cash"] == L_dec["cash"] + 500_000
+      and saved["deposits"][0]["amount"] == 500_000, f"rc={rc}")
+check("CLI 입금 직전 평가액 = 매수호가 평가", abs(saved["deposits"][0]["equity_before"] - eq_dec) < 0.01,
+      f"{saved['deposits'][0]['equity_before']:,.2f} vs {eq_dec:,.2f}")
+check("입금은 보유 · 이력 · 실행 월을 건드리지 않는다", saved["positions"] == L_dec["positions"]
+      and saved["history"] == L_dec["history"] and saved["last_rebalance_month"] == L_dec["last_rebalance_month"])
+
+qd = {c: Quote(p_ + 5, p_ - 5, p_) for c, p_ in PRICES.items()}
+w_now = {"K": 0, "N": 0, "G": 0, "B": 0.581163, "C": 0.418837}
+p_before = make_plan(w_now, lg.positions_qty(L_dec), float(L_dec["cash"]), qd, POL)
+p_after = make_plan(w_now, lg.positions_qty(saved), float(saved["cash"]), qd, POL)
+check("입금 후 계획: 평가액 +50만 · 추가분을 매수에 쓴다 · 매도 없음",
+      abs(p_after.equity - p_before.equity - 500_000) < 1e-6 and not p_after.sells
+      and sum(l.amount for l in p_after.buys) > 400_000, f"매수 {sum(l.amount for l in p_after.buys):,.0f}원")
+
+rc, saved, _ = run_deposit(L_dec, 500_000, orderable=L_dec["cash"] + 499_999)
+check("입금 후 슬리브 현금 > 계좌 주문가능현금 → 거부 · 원장 불변", rc == 1 and saved == L_dec)
+rc, saved, _ = run_deposit(L_dec, 500_000, orderable=L_dec["cash"] + 500_000)
+check("주문가능현금이 딱 맞으면 허용", rc == 0 and saved["cash"] == L_dec["cash"] + 500_000)
+rc, saved, calls = run_deposit(L_dec, 500_000, diffs=["KODEX 단기채권(153130) 계좌 12주 ≠ 원장 11주 (차이 +1)"])
+check("계좌 · 원장 불일치 → 거부 · 원장 불변", rc == 1 and saved == L_dec)
+L_int = lg.with_intent(L_dec, code=CODE["K"], side="buy", qty=1, price=76_215, baseline_qty=0)
+rc, saved, _ = run_deposit(L_int, 500_000, intent_status="waiting")
+check("미정산 intent → 거부", rc == 1 and saved == L_int)
+q_none = {c: Quote(p + 5, p - 5, p) for c, p in PRICES.items()}
+q_none[CODE["B"]] = None
+rc, saved, _ = run_deposit(L_dec, 500_000, quotes=q_none)
+check("보유 종목 평가 단가 없음 → 거부 (TWR 경계를 잴 수 없음)", rc == 1 and saved == L_dec)
+rc, saved, calls = run_deposit(L_dec, 0)
+check("입금액 0 → 거부 · 조회 없음", rc == 1 and saved == L_dec and calls["orderable"] == 0)
+L_done = lg.record_run(L_dec, today=date(2027, 1, 4), status=lg.STATUS_COMPLETE, equity_before=3e6, weights={},
+                       trades=[], weight_error=0.0)
+rc, saved, _ = run_deposit(L_done, 500_000)
+check("같은 달 완료 후 입금도 기록은 된다 (투자는 다음 달)", rc == 0 and saved["cash"] == L_done["cash"] + 500_000
+      and lg.run_block_reason(saved, date(2027, 1, 4)) != "")
 
 print()
 if fails:

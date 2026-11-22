@@ -258,14 +258,27 @@ def make_plan(
     return Plan(equity, cash, dict(weights), lines, c_after, error, warnings)
 
 
+def mark_price(q: Quote | None) -> float:
+    """평가 단가 — 매수 1호가(팔 때 받는 가격), 없으면 직전 종가, 그것도 없으면 0."""
+    if q and q.bid > 0:
+        return q.bid
+    return q.prev_close if q and q.prev_close > 0 else 0.0
+
+
+def unpriced(positions: dict[str, int], quotes: dict[str, Quote | None]) -> list[str]:
+    """보유 중인데 평가 단가가 없는 종목코드 — 평가액을 믿을 수 없다."""
+    return sorted(c for c, n in positions.items() if int(n) > 0 and not mark_price(quotes.get(c)) > 0)
+
+
+def valuation(positions: dict[str, int], cash: float, quotes: dict[str, Quote | None]) -> float:
+    """슬리브 평가액 = 현금 + Σ 보유 × 평가 단가 (`make_plan` 의 E 와 같은 기준)."""
+    return cash + sum(int(n) * mark_price(quotes.get(c)) for c, n in positions.items())
+
+
 def current_weights(positions: dict[str, int], cash: float, quotes: dict[str, Quote | None]) -> dict[str, float]:
-    """표시용 — 현재 슬리브 비중(매수호가 평가, 호가 없으면 직전 종가). 'cash' 키는 슬리브 현금."""
-    vals = {}
-    for k in KEYS:
-        code = UNIVERSE[k].trade_code
-        q = quotes.get(code)
-        px = (q.bid if q and q.bid > 0 else (q.prev_close if q else 0.0))
-        vals[k] = int(positions.get(code, 0)) * px
+    """표시용 — 현재 슬리브 비중(`valuation` 과 같은 평가 단가). 'cash' 키는 슬리브 현금."""
+    vals = {k: int(positions.get(UNIVERSE[k].trade_code, 0)) * mark_price(quotes.get(UNIVERSE[k].trade_code))
+            for k in KEYS}
     total = cash + sum(vals.values())
     if not total > 0:
         return {}

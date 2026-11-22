@@ -1,6 +1,7 @@
 """월 리밸런싱 CLI — 로컬에서 월 1회 수동 실행 (설계: docs/rebalance-design.md).
 
     python -m scripts.rebalance init --capital 3000000 [--strategy ivol_trend|static]
+    python -m scripts.rebalance deposit --amount 500000   # 슬리브에 현금 추가 (다음 execute 에 투자)
     python -m scripts.rebalance status     # 원장 · 계좌 대조 · 현재 비중 vs 목표
     python -m scripts.rebalance plan       # 목표 비중 · 주문 계획 · 오차 · 경고 (주문 없음)
     python -m scripts.rebalance execute    # plan 출력 → y 확인 → 매도 → 매수 → 기록
@@ -22,7 +23,7 @@ from core.market_calendar import is_open_day
 from core.rebalance import executor as ex
 from core.rebalance import ledger as lg
 from core.rebalance import strategy as rs
-from core.rebalance.planner import Plan, current_weights
+from core.rebalance.planner import Plan, current_weights, unpriced, valuation
 from core.rebalance.universe import KEYS, UNIVERSE
 
 
@@ -120,11 +121,58 @@ def cmd_init(args) -> int:
     return 0
 
 
+def cmd_deposit(args) -> int:
+    """슬리브에 현금을 더한다 — 원장 기록만 하고 주문은 내지 않는다(투자는 다음 execute).
+
+    계좌에 돈을 넣는 것만으로는 슬리브가 쓰지 않는다(`execute` 는 min(슬리브 현금, 주문가능현금) 까지만 산다).
+    입금 직전 평가액을 함께 남겨 시간가중 수익률의 구간 경계로 쓴다 — 그래서 원장이 계좌와 맞고 보유 종목
+    평가 단가가 있을 때만 받는다.
+    """
+    if not args.amount > 0:
+        print(f"⛔ 입금액은 양수여야 한다: {args.amount}")
+        return 1
+    with lg.run_lock():
+        today, now = date.today(), datetime.now()
+        snap = ex.prepare(args.ledger, today, now, with_plan=False)
+        L = snap.ledger
+        pos = lg.positions_qty(L)
+        problems = []
+        if snap.intent_status == "waiting" or L.get("intent"):
+            problems.append(f"미정산 주문 의도가 있다 ({L.get('intent')}) — 정산된 뒤 입금한다")
+        if snap.diffs:
+            problems.append("계좌 · 원장 수량 불일치 — " + " / ".join(snap.diffs))
+        if unpriced(pos, snap.quotes):
+            problems.append(f"보유 종목 평가 단가 없음 {unpriced(pos, snap.quotes)} — 입금 직전 평가액을 잴 수 없다")
+        if problems:
+            print("■ 입금 거부")
+            print_blockers(problems)
+            return 1
+        orderable = float(api.get_orderable_cash(UNIVERSE["K"].trade_code)["주문가능현금"])
+        new_cash = float(L["cash"]) + args.amount
+        if new_cash > orderable:
+            print(f"⛔ 입금 후 슬리브 현금 {_won(new_cash)}원 > 계좌 주문가능현금 {_won(orderable)}원 — "
+                  f"계좌에 먼저 입금한 뒤 실행한다")
+            return 1
+        equity = valuation(pos, float(L["cash"]), snap.quotes)
+        L2 = lg.deposit(L, args.amount, equity, now=now)
+        lg.save(L2, args.ledger)
+        log(f"[리밸런싱] 입금 {_won(args.amount)}원 — 직전 평가액 {_won(equity)}원 · 슬리브 현금 "
+            f"{_won(L['cash'])} → {_won(L2['cash'])}원 ({args.ledger})")
+        print(f"✅ 입금 {_won(args.amount)}원 — 슬리브 현금 {_won(L['cash'])} → {_won(L2['cash'])}원 · "
+              f"평가액 {_won(equity)} → {_won(equity + args.amount)}원 · 총 투입 {_won(lg.total_contributed(L2))}원")
+        block = lg.run_block_reason(L2, today)
+        if block:
+            print(f"  ℹ️  {block} — 이 돈은 다음 달 execute 때 투자된다")
+        else:
+            print("  다음: plan 으로 계획 확인 → execute 로 투자")
+        return 0
+
+
 def cmd_status(args) -> int:
     today, now = date.today(), datetime.now()
     snap = ex.prepare(args.ledger, today, now, with_plan=False)
     L = snap.ledger
-    print(f"■ 원장 {args.ledger} — 전략 {L['strategy']} · 기준 자금 {_won(L['capital_base'])}원 · "
+    print(f"■ 원장 {args.ledger} — 전략 {L['strategy']} · 시작 자금 {_won(L['capital_base'])}원 · "
           f"슬리브 현금 {_won(L['cash'])}원")
     print(f"  마지막 실행 {L.get('last_rebalance_month') or '-'} ({L.get('last_status') or '-'})"
           + (f" · 미정산 의도 {L['intent']}" if L.get("intent") else ""))
@@ -134,16 +182,19 @@ def cmd_status(args) -> int:
     pos = lg.positions_qty(L)
     cur = current_weights(pos, float(L["cash"]), snap.quotes)
     if cur:
-        def px(code: str) -> float:
-            q = snap.quotes.get(code)
-            return q.bid if q and q.bid > 0 else (q.prev_close if q else 0.0)
-
-        equity = float(L["cash"]) + sum(qty * px(code) for code, qty in pos.items())
-        base = float(L["capital_base"])
-        print(f"\n■ 현재 비중 vs 목표 — 평가액 {_won(equity)}원 (기준 대비 {(equity / base - 1) * 100:+.2f}%)")
+        equity = valuation(pos, float(L["cash"]), snap.quotes)
+        invested = lg.total_contributed(L)
+        n_dep = len(lg.deposits(L))
+        print(f"\n■ 성과 — 평가액 {_won(equity)}원 · 총 투입 {_won(invested)}원 "
+              f"(시작 {_won(L['capital_base'])} + 입금 {n_dep}회 {_won(invested - float(L['capital_base']))})")
+        print(f"  평가손익 {equity - invested:+,.0f}원 · 시간가중 수익률 {lg.time_weighted_return(L, equity) * 100:+.2f}%"
+              + (f"  ⚠️ 평가 단가 없음: {unpriced(pos, snap.quotes)}" if unpriced(pos, snap.quotes) else ""))
+        print("\n■ 현재 비중 vs 목표")
         for k in KEYS:
             print(f"  {k} {_pad(UNIVERSE[k].name, 20)} 현재 {_pct(cur.get(k, 0.0))} · 목표 {_pct(snap.weights.get(k, 0.0))}")
         print(f"  - {_pad('슬리브 현금', 20)} 현재 {_pct(cur['cash'])} · 목표 {_pct(0.0)}")
+    for d in lg.deposits(L)[-3:]:
+        print(f"  입금 {d['date']} {_won(d['amount'])}원 (직전 평가액 {_won(d['equity_before'])}원)")
     for h in (L.get("history") or [])[-3:]:
         print(f"  이력 {h['date']} {h['status']} · 거래 {len(h['trades'])}건 · 오차 {h['weight_error'] * 100:.1f}%p")
     return 0
@@ -209,12 +260,14 @@ def main(argv: list[str] | None = None) -> int:
     i = sub.add_parser("init", help="원장 생성")
     i.add_argument("--capital", type=float, required=True)
     i.add_argument("--strategy", default=config.REBALANCE_STRATEGY, choices=rs.STRATEGIES)
-    sub.add_parser("status", help="원장 · 대조 · 비중")
+    d = sub.add_parser("deposit", help="슬리브에 현금 추가 (주문 없음)")
+    d.add_argument("--amount", type=float, required=True)
+    sub.add_parser("status", help="원장 · 대조 · 비중 · 성과")
     sub.add_parser("plan", help="주문 계획 (dry-run)")
     sub.add_parser("execute", help="주문 실행 (확인 프롬프트)")
     args = p.parse_args(argv)
     try:
-        return {"init": cmd_init, "status": cmd_status, "plan": cmd_plan, "execute": cmd_execute}[args.cmd](args)
+        return {"init": cmd_init, "deposit": cmd_deposit, "status": cmd_status, "plan": cmd_plan, "execute": cmd_execute}[args.cmd](args)
     except lg.LedgerError as e:
         print(f"⛔ {e}")
         return 1

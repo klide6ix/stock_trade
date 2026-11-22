@@ -55,6 +55,7 @@ def new_ledger(capital: float, strategy: str, today: date | None = None) -> dict
         "last_rebalance_month": None,
         "last_status": None,
         "created": (today or date.today()).isoformat(),
+        "deposits": [],
         "history": [],
     }
 
@@ -88,8 +89,9 @@ def save(ledger: dict[str, Any], path: str = LEDGER_FILE) -> None:
 
 
 @contextlib.contextmanager
-def run_lock(path: str = LOCK_FILE):
+def run_lock(path: str | None = None):
     """동시 실행 잠금. 이미 잡혀 있으면 기다리지 않고 `LedgerError`."""
+    path = path or LOCK_FILE
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     f = open(path, "a+")
     try:
@@ -136,6 +138,50 @@ def apply_fill(ledger: dict[str, Any], code: str, side: str, qty: int, amount: f
     else:
         out["positions"].pop(code, None)
     return out
+
+
+# ── 입금 · 수익률 ─────────────────────────────────────────────────────────────
+#
+# 입금이 섞이면 '평가액 ÷ 시작 자금' 은 수익률이 아니다(입금액이 수익처럼 보인다). 입금마다 **직전
+# 평가액**을 남겨 두고 구간별 수익률을 곱하는 시간가중 수익률(TWR)로 운용 성과를 잰다 — 언제 얼마를
+# 넣었는지와 무관하게 전략 자체의 성과다. 실제 손익(원)은 평가액 − 총 투입액으로 따로 본다.
+
+def deposits(ledger: dict[str, Any]) -> list[dict]:
+    """입금 이력 (init 이전 버전 원장에는 키가 없다)."""
+    return list(ledger.get("deposits") or [])
+
+
+def total_contributed(ledger: dict[str, Any]) -> float:
+    """총 투입액 = 시작 자금 + Σ 입금."""
+    return float(ledger["capital_base"]) + sum(float(d["amount"]) for d in deposits(ledger))
+
+
+def deposit(ledger: dict[str, Any], amount: float, equity_before: float,
+            now: datetime | None = None) -> dict[str, Any]:
+    """슬리브에 현금 입금. `equity_before` 는 입금 **직전** 슬리브 평가액(TWR 구간 경계)."""
+    if not amount > 0:
+        raise ValueError(f"입금액은 양수여야 한다: {amount}")
+    if not equity_before > 0:
+        raise ValueError(f"입금 직전 평가액이 0 이하: {equity_before}")
+    now = now or datetime.now()
+    out = copy.deepcopy(ledger)
+    out["cash"] = round(float(out["cash"]) + float(amount), 2)
+    out.setdefault("deposits", []).append({
+        "date": now.date().isoformat(),
+        "at": now.isoformat(timespec="seconds"),
+        "amount": float(amount),
+        "equity_before": round(float(equity_before), 2),
+    })
+    return out
+
+
+def time_weighted_return(ledger: dict[str, Any], equity_now: float) -> float:
+    """시작부터 지금까지 TWR. 구간 = 시작(또는 직전 입금 직후) → 다음 입금 직전(또는 지금)."""
+    growth, base = 1.0, float(ledger["capital_base"])
+    for d in deposits(ledger):
+        growth *= float(d["equity_before"]) / base
+        base = float(d["equity_before"]) + float(d["amount"])
+    return growth * (equity_now / base) - 1
 
 
 # ── intent (write-ahead) ──────────────────────────────────────────────────────
