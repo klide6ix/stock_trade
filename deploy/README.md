@@ -1,5 +1,7 @@
 # 운영 서버(EC2) 평일 장중 가동
 
+> **2026-11-22 종료됨** — 단기 매매 운영 종료에 따라 EventBridge 스케줄 `stock-trade-start`(`cron(20 8 ? * MON-FRI *)`) · `stock-trade-stop`(`cron(40 15 ? * MON-FRI *)`, 시간대 Asia/Seoul, 역할 `stock-trade-scheduler`)을 삭제하고 인스턴스를 terminate 했다. 아래는 다시 구축할 때의 참고 절차다(새 인스턴스 · 1회 설정부터).
+
 개장일에만, 장중에만 서버를 켠다. 부팅하면 먼저 main 의 새 커밋을 검증해 반영하고, 트레이더를 띄운 뒤, 바뀐 접속 주소를 이메일(SNS)로 보낸다. **배포는 `git push` 하나로 끝나고, 다음 날 08:20 에 반영된다.**
 
 ```
