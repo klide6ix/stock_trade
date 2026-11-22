@@ -14,6 +14,7 @@ from config import (
     SHORT_TERM_PEAK_DROP_PCT,
     SHORT_TERM_STOP_LOSS_MULT,
     SHORT_TERM_STOP_LOSS_PCT,
+    SHORT_TERM_VOL_TARGET_PCT,
     STOP_LOSS_PCT,
 )
 
@@ -63,6 +64,8 @@ DEFAULTS: dict[str, Any] = {
     "short_term_stop_loss_pct": SHORT_TERM_STOP_LOSS_PCT,  # 고정 모드 손절 % (배수 모드에선 fallback)
     "short_term_peak_drop_pct": SHORT_TERM_PEAK_DROP_PCT,  # 고정 모드 최고가 대비 청산 %
     "short_term_close_at_market_end": False, # True 면 당일 15:15 강제청산 (오버나이트 미보유)
+    # 변동성 타깃 사이징 — 진입 금액 = 자금 풀 × min(1, 이 값 ÷ max(20일, 5일) σ). 0 = 끔(전액).
+    "short_term_vol_target_pct": SHORT_TERM_VOL_TARGET_PCT,
     # 후보 목록 — 오늘 방향에 맞는 ETF(1순위 + 대체). selected_at 날짜가 오늘과 다르면 재선정.
     "short_term_candidates": {
         "selected_at": None,            # ISO 시각 — 날짜 부분이 오늘과 다르면 후보 재선정 트리거
@@ -77,6 +80,8 @@ DEFAULTS: dict[str, Any] = {
         "selected_at": None,            # 활성 종목으로 지정된 시각
         "selection_reason": None,       # 선정 사유 (예: "📈 상승 판정 (점수 +0.42) · ...")
         "direction": None,              # 선정 당시 시장 방향 ("up" | "down")
+        "vol": None,                    # 청산선 기준 σ(%) — min(20일, 5일)
+        "size_vol": None,               # 진입 금액 기준 σ(%) — max(20일, 5일)
         "auto_enabled": False,          # 자동매매 ON/OFF (매수·매도 모두 제어)
         # ── 자체 원장 — 증권사 평단과 독립적으로 단기 매매 포지션만 추적 ──
         # (자금은 슬롯이 아니라 위의 `short_term_pool` 이 들고 있다)

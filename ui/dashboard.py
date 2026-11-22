@@ -15,6 +15,7 @@ from config import (
     SHORT_TERM_PEAK_DROP_PCT,
     SHORT_TERM_STOP_LOSS_MULT,
     SHORT_TERM_STOP_LOSS_PCT,
+    SHORT_TERM_VOL_TARGET_PCT,
 )
 from core.kis_api import get_holdings, get_current_price, get_cash_balance, get_orderable_cash
 from core.logger import current_log_file, latest_log_file
@@ -533,11 +534,13 @@ def render_short_term(market_open: bool) -> None:
             + (" (개장 즉시)" if buy_delay == 0 else f" (개장 후 {buy_delay}분)")
             + f" ~ **{buy_until} 까지만** 신규 진입합니다(이후에는 자동매매를 켜도 다음 거래일까지 "
             f"진입하지 않으며, 직접 '교체' 한 종목만 예외). 지정가가 일부만 체결되면 잔량을 취소하고 "
-            f"남은 예산으로 곧바로 다시 주문합니다. 수량은 **min(자금 풀 ÷ 현재가, KIS 최대매수수량)** — "
+            f"남은 예산으로 곧바로 다시 주문합니다. 수량은 **min(진입 예산 ÷ 현재가, KIS 최대매수수량)** — "
             f"시장가는 KIS 가 상한가(+30%) 기준으로 증거금을 계산하므로 실제 매수 여력으로 상한을 씌웁니다.\n"
             f"- **자금 풀**: 배정액 {seed:,.0f}원에서 출발해 청산할 때마다 **실현손익이 그대로 누적**됩니다. "
             f"번 만큼 다음 진입 금액이 커지고(복리), 잃은 만큼 작아집니다 — 일반 매수 자금에서 손실을 "
             f"보충하거나 이익을 빼내지 않습니다.\n"
+            f"- **진입 예산 (변동성 타깃)**: 자금 풀 × **min(1, 타깃 σ ÷ max(20일, 5일) σ)**. 시장이 "
+            f"거칠수록 덜 사서 방향이 틀린 날의 손실을 줄이고, 남긴 몫은 풀에 그대로 둡니다.\n"
             + (
                 f"- **청산(4중)**: ① 손절 매수가 대비 **-{strategy.stop_loss_mult:g}σ** · "
                 f"② 매수 후 **최고가 대비 -{strategy.peak_drop_mult:g}σ** "
@@ -717,7 +720,14 @@ def _render_short_term_pool(seed: float, pool: float, slot: dict, price: float |
             f"평가손익 {unrealized:+,.0f}원) — 청산 시 풀은 약 **{pool + unrealized:,.0f}원** 이 됩니다."
         )
     else:
-        st.caption(f"📌 다음 진입 예산: **{pool:,.0f}원** (주문가능금액이 이보다 적으면 그만큼만 매수)")
+        from core.short_term import entry_size_ratio
+        from core.trader import short_term_vol_target_pct
+
+        ratio, reason = entry_size_ratio(slot, short_term_vol_target_pct())
+        st.caption(
+            f"📌 다음 진입 예산: **{pool * ratio:,.0f}원** — 자금 풀 {pool:,.0f}원 × {reason} "
+            f"(주문가능금액이 이보다 적으면 그만큼만 매수)"
+        )
 
     if abs(realized_pnl) > 0.5 and st.button(
         "자금 풀을 배정액으로 초기화", key="st_reset_pool",
@@ -1177,6 +1187,8 @@ def _init_sidebar_state(settings: dict) -> None:
         load_settings().get("buy_order_type", "limit")
     ).lower() != "market"
     st.session_state.short_term_budget_input = int(_num("short_term_budget", 3_000_000, 1))
+    st.session_state.short_term_vol_target_input = _num(
+        "short_term_vol_target_pct", SHORT_TERM_VOL_TARGET_PCT, 0.0)
     st.session_state.short_term_stop_loss_input = _num(
         "short_term_stop_loss_pct", SHORT_TERM_STOP_LOSS_PCT, 0.1)
     st.session_state.short_term_peak_drop_input = _num(
@@ -1291,6 +1303,10 @@ def _on_short_term_exit_min_change() -> None:
 
 def _on_short_term_exit_max_change() -> None:
     set_setting("short_term_exit_max_pct", float(st.session_state.short_term_exit_max_input))
+
+
+def _on_short_term_vol_target_change() -> None:
+    set_setting("short_term_vol_target_pct", float(st.session_state.short_term_vol_target_input))
 
 
 def _on_short_term_close_end_change() -> None:
@@ -1427,6 +1443,15 @@ def render_sidebar() -> tuple[bool, int, str, str, float]:
             key="short_term_budget_input",
             on_change=_on_short_term_budget_change,
             help="단기 매매에 배정할 자금(씨드). 청산할 때마다 실현손익이 누적되며, 이 값을 바꾸면 자금 풀이 새 금액으로 재설정됩니다.",
+        )
+        st.number_input(
+            "변동성 타깃 (%) — 진입 금액",
+            min_value=0.0, max_value=20.0, step=0.5,
+            key="short_term_vol_target_input",
+            on_change=_on_short_term_vol_target_change,
+            help="진입 금액 = 자금 풀 × min(1, 이 값 ÷ σ), σ 는 max(20일, 5일) 일간 실현변동성. "
+                 "시장이 거칠수록 덜 사서 방향이 틀린 날의 손실을 줄입니다. 검증 권장값 3.0% "
+                 "(153거래일: MDD -20.1% → -14.5%, Sharpe 2.29 → 2.54, 수익 +116.7% → +92.3%). 0 이면 끔(자금 풀 전액).",
         )
         st.radio(
             "청산선 산출 방식",

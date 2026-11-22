@@ -4,7 +4,9 @@
   - 방향 판정: 현행 가중치(갭 .50 / 전일 평균회귀 .25 / 이평선 .15 / 3일 .10) + 실현변동성 정규화
   - **갭 신호는 09:00 첫 폴링 가격**을 쓴다 — 개장 직후 최종 재판정(`trader.open_rejudge_window`)이
     실시간 등락률로 방향을 확정하므로, 예상체결가(추정)가 아니라 실제 개장가가 판정 근거다.
-  - 진입: 판정과 같은 사이클(09:00 첫 폴링)에 그 가격으로 매수, 예산 = 자금 풀 전액
+  - 진입: 판정과 같은 사이클(09:00 첫 폴링)에 그 가격으로 매수, 예산 = 자금 풀 × 변동성 타깃
+    비율(**구현된 `entry_size_ratio` 를 그대로 호출**, σ = max(20일, 5일)). CLI 기본값은 운영
+    기본값(`config.SHORT_TERM_VOL_TARGET_PCT`)이고 `--vol-target 0` 이면 전액(이전 동작)이다
   - 청산(4중): **구현된 `EtfDayTradeStrategy.should_sell` 을 그대로 호출**한다 — 청산선은
     진입 시점 σ 의 배수(손절 2.5σ / 트레일링 2.0σ, 5~15% 클램프)로 산출된다
   - 재진입 차단은 **구현된 `blocks_reentry` 를 그대로 호출**한다 — 그날 산 포지션의
@@ -37,13 +39,16 @@ from core.market_direction import (
     _norm,
     realized_vol,
     realized_vol_adaptive,
+    realized_vol_upper,
 )
+from config import SHORT_TERM_VOL_TARGET_PCT
 from core.short_term import (
     SELL_MARKET_END,
     SELL_PEAK_DROP,
     SELL_STOP_LOSS,
     EtfDayTradeStrategy,
     blocks_reentry,
+    entry_size_ratio,
     mark_entry,
 )
 from core.strategy.buy._indicators import sma
@@ -117,8 +122,16 @@ def daily_vols(days_all: list[str], vol_fn=realized_vol_adaptive) -> dict[str, f
     return vols
 
 
+def size_vol_on(date: str) -> float:
+    """그날 진입 금액 기준 σ — 그날 이전 확정 종가로 `realized_vol_upper`(운영과 동일)."""
+    idx = proxy_dates.index(date)
+    closes = [proxy_bars[x]["close"] for x in reversed(proxy_dates[:idx])]
+    return realized_vol_upper(closes) if len(closes) > 2 else 0.0
+
+
 def run(days: list[str], vols: dict[str, float], strategy=None,
-        entry_at: str = "0900", seed: float = SEED, reentry_rule=blocks_reentry) -> dict:
+        entry_at: str = "0900", seed: float = SEED, reentry_rule=blocks_reentry,
+        vol_target: float = 0.0) -> dict:
     """시뮬레이션 본체 — 청산 판정은 `strategy.should_sell` 에 그대로 위임한다.
 
     Args:
@@ -127,6 +140,10 @@ def run(days: list[str], vols: dict[str, float], strategy=None,
             `short_term_buy_window_open()` 이 매수만 막고 매도는 막지 않는다.
         reentry_rule: `(decision, slot, now) -> 차단 여부`. 기본은 운영 구현 `blocks_reentry`.
             비교용으로 옛 규칙(사유만 보고 차단)을 넣을 수 있다 — `_compare_reentry_block.py`.
+        vol_target: 변동성 타깃 사이징의 타깃 σ(%). **기본 0 = 끔(자금 풀 전액)** — 이 함수를
+            부르는 기존 검증 스크립트(청산선·보유 방식·재진입 규칙 비교)는 전액 진입을 전제로
+            README 에 수치를 남겼고, `_compare_carry_mode` 는 자기 루프와 이 함수의 결과가
+            같은지 검산한다. 운영 재현은 CLI(`main`)가 운영 기본값을 넘겨서 한다.
 
     Returns:
         {rows, trades, pool, equity} — rows 는 일자별 표, pool 은 실현 자금 풀.
@@ -180,7 +197,8 @@ def run(days: list[str], vols: dict[str, float], strategy=None,
             hit = price_at(bars, entry_at)
             if hit:
                 entry_time, entry = hit
-                qty = int(pool // (entry * (1 + FEE_RATE)))
+                ratio, _ = entry_size_ratio({"size_vol": size_vol_on(date)}, vol_target)
+                qty = int(pool * ratio // (entry * (1 + FEE_RATE)))
                 if qty > 0:
                     vol = vols[date]
                     slot = mark_entry({"code": code, "vol": vol}, entry, qty,
@@ -190,7 +208,7 @@ def run(days: list[str], vols: dict[str, float], strategy=None,
                            "invested": qty * entry * (1 + FEE_RATE), "peak": entry,
                            "row": row, "slot": slot}
                     row.update(종목=NAMES[code], 진입가=entry, 수량=qty,
-                               투입액=pos["invested"], vol=vol,
+                               투입액=pos["invested"], vol=vol, 투입비율=ratio,
                                손절선=stop_pct, 청산선=peak_pct)
 
                     # ── 4. 장중 1분 폴링 — 최고가 갱신 + 청산 판정 ──
@@ -244,13 +262,17 @@ def main(argv: list[str] | None = None) -> None:
                     help=f"시드 금액 (기본 {SEED:,.0f}원)")
     ap.add_argument("--entry", default="0900",
                     help="진입 폴링 시각 HHMM (기본 0900 = 개장 즉시, 0905 = 5분 지연)")
+    ap.add_argument("--vol-target", type=float, default=SHORT_TERM_VOL_TARGET_PCT,
+                    help=f"변동성 타깃 사이징 σ%% (기본 {SHORT_TERM_VOL_TARGET_PCT:g} = 운영값, "
+                         f"0 = 끔·자금 풀 전액)")
     args = ap.parse_args(argv)
 
     _load_cache()
     days_all = [d for d in proxy_dates if d <= args.end]
     days = ([d for d in days_all if d >= args.start] if args.start
             else days_all[-args.days:])
-    result = run(days, daily_vols(days_all), entry_at=args.entry, seed=args.seed)
+    result = run(days, daily_vols(days_all), entry_at=args.entry, seed=args.seed,
+                 vol_target=args.vol_target)
     rows, trades, pool, pos = (result["rows"], result["trades"],
                                result["pool"], result["pos"])
     _save_cache()
@@ -261,9 +283,11 @@ def main(argv: list[str] | None = None) -> None:
                    + (f" (개장 후 {delay}분 지연)" if delay else " (개장 즉시)"))
     print(f"시드 {args.seed:,.0f}원 · {days[0]} ~ {days[-1]} ({len(days)}거래일) · {entry_label} · "
           f"청산선 {STRATEGY.display_name.split(' · ', 2)[-1]} · "
-          f"수수료 {FEE_RATE * 100:.4f}% 편도\n")
+          f"수수료 {FEE_RATE * 100:.4f}% 편도 · "
+          + (f"변동성 타깃 {args.vol_target:g}% (σ=max(20일,5일))" if args.vol_target > 0
+             else "사이징 끔(자금 풀 전액)") + "\n")
     head = (f"{'#':>2} {'날짜':>11} {'방향':>7} {'점수':>7} {'매수 종목':>13} {'매수가':>9} "
-            f"{'수량':>6} {'σ':>6} {'손절선':>7} {'청산선':>7} {'청산일':>8} {'청산가':>9} {'사유':>11} "
+            f"{'수량':>6} {'투입':>5} {'σ':>6} {'손절선':>7} {'청산선':>7} {'청산일':>8} {'청산가':>9} {'사유':>11} "
             f"{'손익':>11} {'수익률':>8} {'평가자산':>12} {'누적':>8}")
     print(head)
     print("─" * len(head))
@@ -273,7 +297,7 @@ def main(argv: list[str] | None = None) -> None:
         print(
             f"{r['n']:>2} {d[:4]}-{d[4:6]}-{d[6:]:>2} {r.get('방향', '판정불가'):>6} "
             f"{r.get('score', 0):>+7.3f} {r.get('종목', '—'):>12} "
-            f"{r.get('진입가', 0):>9,.0f} {r.get('수량', 0):>6,} "
+            f"{r.get('진입가', 0):>9,.0f} {r.get('수량', 0):>6,} {r.get('투입비율', 0) * 100:>4.0f}% "
             f"{r.get('vol', 0):>5.2f}% {r.get('손절선', 0):>6.1f}% {r.get('청산선', 0):>6.1f}% "
             f"{(cd[4:6] + '-' + cd[6:]) if cd else (r.get('비고') or '—'):>8} "
             f"{r.get('청산가', 0):>9,.0f} {r.get('사유', '보유 중' if r.get('종목') else '—'):>10} "

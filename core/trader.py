@@ -15,6 +15,7 @@ from config import (
     SHORT_TERM_PEAK_DROP_PCT,
     SHORT_TERM_STOP_LOSS_MULT,
     SHORT_TERM_STOP_LOSS_PCT,
+    SHORT_TERM_VOL_TARGET_PCT,
 )
 from core.kis_api import (
     get_holdings,
@@ -46,6 +47,7 @@ from core.short_term import (
     clear_position,
     drop_entry_intent,
     entry_intent,
+    entry_size_ratio,
     has_pending,
     has_position,
     is_blocked,
@@ -335,6 +337,18 @@ def short_term_pool() -> float:
     except (TypeError, ValueError):
         return short_term_budget()
     return max(0.0, value)
+
+
+def short_term_vol_target_pct() -> float:
+    """변동성 타깃 사이징의 타깃 σ(%). 0 이면 사이징 끔(자금 풀 전액). 잘못된 값은 기본값.
+
+    0 을 '끔' 으로 허용해야 하므로 `_safe_float_setting(minimum=...)` 대신 음수만 거른다.
+    """
+    try:
+        value = float(get_setting("short_term_vol_target_pct"))
+    except (TypeError, ValueError):
+        return SHORT_TERM_VOL_TARGET_PCT
+    return value if value >= 0 else SHORT_TERM_VOL_TARGET_PCT
 
 
 def apply_short_term_pnl(invested: float, realized: float) -> float:
@@ -1099,9 +1113,13 @@ class Trader:
     def _short_term_enter(self, slot: dict, current_price: float, reason: str) -> None:
         """진입 주문 + 자체 원장 기록.
 
-        예산 = 자금 풀 잔액. 자금 풀은 배정액(씨드)에서 출발해 청산할 때마다 실현손익이
-        누적되므로, **번 만큼 다음 진입 금액이 커지고 잃은 만큼 작아진다**. 일반 매수
-        자금에서 손실을 보충하거나 이익을 빼내지 않고 풀 안에서만 굴린다.
+        예산 = 자금 풀 잔액 × **변동성 타깃 비율**(`entry_size_ratio`). 자금 풀은 배정액(씨드)에서
+        출발해 청산할 때마다 실현손익이 누적되므로, **번 만큼 다음 진입 금액이 커지고 잃은 만큼
+        작아진다**. 일반 매수 자금에서 손실을 보충하거나 이익을 빼내지 않고 풀 안에서만 굴린다.
+
+        비율은 `min(1, 타깃 σ ÷ max(20일, 5일) σ)` — 시장이 거칠수록 덜 사서 방향이 틀린 날의
+        손실 크기를 줄인다. 쓰지 않은 몫은 풀에 그대로 남는다(정산은 투입액 기준이라 손익에
+        섞이지 않는다).
 
         주문 유형은 기본 **지정가**(`buy_order_type`)다. 단가는 주문 수량을 덮는 매도호가로
         잡아 즉시 체결을 노리되, KIS 증거금이 주문 단가 기준이라 시장가보다 약 30% 더 살 수
@@ -1116,7 +1134,11 @@ class Trader:
         code = slot["code"]
         name = slot.get("name") or code
 
-        pool = short_term_pool()
+        pool_total = short_term_pool()
+        size_ratio, size_reason = entry_size_ratio(slot, short_term_vol_target_pct())
+        # 이번 진입에 쓸 예산. 아래 루프의 '자금풀' 은 전부 이 값이다 — 사이징으로 남긴 몫을
+        # 부분 체결 재주문이 다시 끌어다 쓰면 안 된다.
+        pool = pool_total * size_ratio
         limit = use_limit_buy()
 
         # 주문 전 잔고가 진입 의도(write-ahead)의 기준선이다. 못 구하면 끊겼을 때 회수할 방법이
@@ -1165,7 +1187,8 @@ class Trader:
                 log(
                     f"[단기매매][{name}({code})] ★ 진입 ({reason}) → "
                     f"{'지정가' if limit else '시장가'} {qty}주 × {order_price:,.0f}원 "
-                    f"≈ {qty * order_price:,.0f}원 (자금풀 {pool:,.0f}원 · {price_reason} · {qty_reason})"
+                    f"≈ {qty * order_price:,.0f}원 (예산 {pool:,.0f}원 = 자금풀 {pool_total:,.0f}원 · {size_reason} "
+                    f"· {price_reason} · {qty_reason})"
                 )
                 slot = with_entry_intent(
                     slot, baseline_qty=baseline, planned_qty=qty, price=order_price
@@ -1224,7 +1247,7 @@ class Trader:
         if total_qty < target_qty:
             log(
                 f"[단기매매][{name}({code})] ⚠️ 목표 {target_qty}주 중 {total_qty}주만 체결 — "
-                f"자금풀 {pool - invested:,.0f}원 유휴 (주문 {len(fills)}건 체결)"
+                f"예산 {pool - invested:,.0f}원 유휴 (주문 {len(fills)}건 체결)"
             )
         self.log_trade("buy", code, name, avg_price, total_qty, reason=f"[단기매매] {reason}")
 

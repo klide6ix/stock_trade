@@ -148,6 +148,30 @@ def realized_vol_adaptive(
     return min(realized_vol(closes, window), realized_vol(closes, short_window))
 
 
+def realized_vol_upper(
+    closes: list[float],
+    window: int = VOL_WINDOW,
+    short_window: int = VOL_SHORT_WINDOW,
+) -> float:
+    """진입 금액(사이징)용 일간 변동성(%) — 장기·단기 창 중 **큰 쪽**.
+
+    `realized_vol_adaptive` 와 정반대로 max 를 쓴다. 둘 다 '안전한 쪽' 을 고른 결과다.
+      - 청산선: 짧은 표본이 격하다고 보호장치를 **넓히지 않는다** → min.
+      - 사이징: 짧은 표본이 격하면 **바로 덜 산다** → max. 20일 σ 는 국면 전환을 늦게
+        따라온다(2026-10 초 20일 σ 2.0% · 실제 갭 -5.8% · -9.1%). 20일 σ 만 쓰면 10~11월
+        평균 투입이 거의 줄지 않는다(근거 수치는 `config.SHORT_TERM_VOL_TARGET_PCT` 주석).
+
+    **신호 정규화·청산선에는 쓰지 않는다** — 진입 수량만 정한다.
+
+    Args:
+        closes: 종가 시계열 (최신순, index 0 = 가장 최근).
+
+    Returns:
+        일간 변동성(%). 두 창 모두 `VOL_FLOOR_PCT` 하한이 걸린 뒤 큰 쪽이 선택된다.
+    """
+    return max(realized_vol(closes, window), realized_vol(closes, short_window))
+
+
 # MAD(중앙값 절대편차)를 표준편차와 같은 척도로 맞추는 상수.
 # 정규분포에서 MAD ≈ 0.6745σ 이므로 1/0.6745 = 1.4826 을 곱하면 σ 와 직접 비교된다.
 _MAD_TO_SIGMA = 1.4826
@@ -304,7 +328,8 @@ def judge_direction(
 
     Returns:
         {direction, score, signals[], summary, prev_close, vol, gap_source, judged_at}
-        `vol` 은 정규화 스케일로 쓴 일간 실현변동성(%).
+        `vol` 은 정규화 스케일로 쓴 일간 실현변동성(%). `exit_vol` 은 청산선 기준
+        (min(20일, 5일)), `size_vol` 은 진입 금액 기준(max(20일, 5일)) σ 다.
         조회 실패 등으로 판정 불가하면 direction=neutral, score=0, summary 에 사유.
 
     호출 수: 일봉 1 + 갭 신호 1 = 2회.
@@ -334,6 +359,8 @@ def judge_direction(
     # 청산선 배수의 기준은 **별도**다 — 정규화 배수는 20일 σ 를 전제로 보정돼 있어 스케일을
     # 바꾸면 방향 판정이 달라지지만, 청산선은 국면 전환에 빨리 반응해야 한다.
     exit_vol = realized_vol_adaptive(closes)
+    # 진입 금액(사이징) 기준은 또 별도다 — 거칠어진 국면에 바로 반응하도록 큰 쪽을 쓴다.
+    size_vol = realized_vol_upper(closes)
 
     signals: list[dict[str, Any]] = []
     weighted_sum = 0.0
@@ -392,6 +419,7 @@ def judge_direction(
         "prev_close": prev_close,
         "vol": round(vol, 3),
         "exit_vol": round(exit_vol, 3),
+        "size_vol": round(size_vol, 3),
         "gap_source": gap_source if gap_pct is not None else None,
         "gap_detail": gap_detail,
         "judged_at": now.isoformat(),
@@ -417,6 +445,7 @@ def _unavailable(reason: str, now: datetime) -> dict[str, Any]:
         "prev_close": 0.0,
         "vol": 0.0,
         "exit_vol": 0.0,
+        "size_vol": 0.0,
         "gap_source": None,
         "gap_detail": "",
         "judged_at": now.isoformat(),

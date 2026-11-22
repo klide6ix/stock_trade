@@ -229,6 +229,8 @@ class EtfDayTradeStrategy:
                 # (구버전 판정 결과에는 없으므로 `vol` 로 fallback).
                 "변동성(%)": round(
                     float(verdict.get("exit_vol") or verdict.get("vol") or 0), 3),
+                # 진입 금액 기준 σ — max(20일, 5일). 구버전 판정에는 없다(→ 사이징 생략).
+                "사이징변동성(%)": round(float(verdict.get("size_vol") or 0), 3),
                 "우선순위": rank,
                 "선정사유": (
                     f"{direction_label(direction)} 판정 (점수 {score:+.2f}) · "
@@ -371,6 +373,7 @@ EMPTY_TARGET: dict[str, Any] = {
     "selection_reason": None,
     "direction": None,              # "up" | "down" — 선정 당시 시장 방향
     "vol": None,                    # 선정 시점 일간 실현변동성(%) — 청산선 배수의 기준
+    "size_vol": None,               # 선정 시점 진입 금액 기준 σ(%) — max(20일, 5일)
     "auto_enabled": False,
     # ── 자체 원장 (포지션) ──
     "entry_price": None,            # 단기 매매가 실제로 진입한 체결 평균가 (증권사 평단과 독립)
@@ -416,6 +419,7 @@ def target_to_settings(
         "selection_reason": target.get("선정사유"),
         "direction": target.get("방향"),
         "vol": target.get("변동성(%)"),
+        "size_vol": target.get("사이징변동성(%)"),
     }
 
 
@@ -445,6 +449,40 @@ def slot_vol(slot: dict[str, Any] | None) -> float | None:
     except (TypeError, ValueError):
         return None
     return value if value > 0 else None
+
+
+def entry_size_ratio(slot: dict[str, Any] | None, target_pct: float) -> tuple[float, str]:
+    """변동성 타깃 사이징 — 자금 풀 중 이번 진입에 쓸 비율과 그 근거 라벨.
+
+    `비율 = min(1, 타깃 ÷ σ)`, σ 는 슬롯의 `size_vol`(max(20일, 5일) 일간 실현변동성).
+    시장이 거칠수록 덜 사서 방향이 틀린 날의 손실 크기를 국면과 무관하게 비슷하게 맞춘다
+    (근거는 `config.SHORT_TERM_VOL_TARGET_PCT` 주석).
+
+    **σ 를 모르면 전액(1.0)** 으로 진입한다 — 이 기능 이전 동작과 같다. 배포 직전에 저장된
+    슬롯이나 구버전 판정 결과에는 `size_vol` 이 없으므로, 그 경우 수량이 갑자기 0 이 되거나
+    임의의 값으로 줄어드는 대신 기존 동작을 유지하고 라벨로 사유를 남긴다.
+
+    Args:
+        slot: 활성 슬롯 (`size_vol` 사용).
+        target_pct: 타깃 일간 변동성(%). 0 이하이면 사이징을 끈다(전액).
+
+    Returns:
+        (0 초과 1 이하 비율, 로그·화면용 라벨).
+    """
+    try:
+        target = float(target_pct)
+    except (TypeError, ValueError):
+        target = 0.0
+    if target <= 0:
+        return 1.0, "변동성 사이징 꺼짐 — 자금 풀 전액"
+    try:
+        sigma = float((slot or {}).get("size_vol") or 0)
+    except (TypeError, ValueError):
+        sigma = 0.0
+    if sigma <= 0:
+        return 1.0, "사이징 σ 없음 — 자금 풀 전액"
+    ratio = min(1.0, target / sigma)
+    return ratio, f"투입 {ratio * 100:.0f}% (타깃 {target:.1f}% ÷ σ {sigma:.2f}%)"
 
 
 def entry_price(slot: dict[str, Any] | None) -> float | None:
