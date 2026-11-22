@@ -521,12 +521,25 @@
   - **운영 종료** — EventBridge 스케줄 `stock-trade-start`/`stop` 삭제 · EC2 `i-07063559d4c6bb3b2` **terminate**(EBS 함께 삭제, 스냅샷·Elastic IP 없음). 서버의 `.env` · 운영 `settings.json` · 로그는 사라졌고 체결 내역은 KIS 에서 계속 조회된다. 11-20 진입한 KODEX 인버스 2,010주는 사용자가 증권 앱으로 직접 정리. SNS topic · IAM 역할 · 보안 그룹은 비용이 없어 남겨 두었다. 위 변동성 타깃 사이징(`4cb06af`)은 코드에 남아 있으나 운영되지 않는다
   - 일봉은 `data/.long_history/` 에 캐시한다(수정주가라 받은 날 기준 한 벌로만 쓴다, `--refresh` 로 재수집). 위 수치는 끝 날짜 2026-11-20 기준
   - 재현: `python -m scripts._check_direction_long` · `_check_stocks_long` · `_check_alloc_long` · `_check_live_pnl [시작] [끝]`
+- [x] **월 리밸런싱 모듈 v1 구현 — 설계 §12 의 1~3단계 (2026-11-22)** — [docs/rebalance-design.md](docs/rebalance-design.md) 대로 `core/rebalance/`(universe · strategy · planner · ledger · executor) + CLI [scripts/rebalance.py](scripts/rebalance.py)(`init` · `status` · `plan` · `execute`). 로컬 Mac 에서 월 1회 수동 실행하며 상시 서버는 없다
+  - **결정 (D1~D4, 전부 권장안)** — 기본 전략 **A 역변동성 + 200일선**(`config.REBALANCE_STRATEGY`, B 정적 30/30/20/20 도 같은 인터페이스) · 자금 **300만** · **일반 위탁 계좌**(현 `ACCOUNT_NO`) · 실행 **첫 거래일 장중**(설계 D4 — 늦어져도 그 달 안이면 된다는 지연 민감도 근거는 `0f84d9c`). 주문 창 09:05~15:10 밖은 거부하고, 첫 거래일이 아니거나 09:30~10:30 밖이면 안내만 한다
+  - **V1 실호출 확인** (`search-stock-info` CTPF1002R) — 5종 모두 상장 중 · 거래정지 아님. **148070 은 KOSEF → `KIWOOM 국고채10년`** 으로 브랜드가 바뀌었다. 신호 · 주문 종목은 `signal_code` / `trade_code` 로 분리했지만 v1 은 같다(V4 저가 대체 ETF 검증 전)
+  - **백테스트와 같은 코드** — `_check_alloc_long` 이 `core/rebalance/strategy.py` 를 import 하도록 리팩터링. 출력 전체가 리팩터링 전과 `diff` 없이 같고, 월말 비중 167회가 원문 식과 **`==` 로 일치**한다. 백테스트 warm-up(200일선 판정 전)은 백테스트 쪽에서만 처리하고, 실거래는 종가 201개 미만이면 `InsufficientData` 로 **실행을 거부**한다(현금 전량으로 바꾸지 않음). 장중 봉(종가 = 현재가)은 버리고 다섯 자산 공통 거래일만 쓴다
+  - **주문 계획** (순수 함수) — 매수1호가 평가 · 매도1호가 floor · 탐욕 보정(부족분이 양수인 종목만) · 수수료 여유 0.05% · 최소 주문액 5만 생략 · 매도 먼저. 설계 §6.3 표(300만 · 전략 B)를 **12/6/30/5주 · 잔여 12,310원 · 오차 3.9%p** 로 재현. 오차는 잔여 현금을 목표 0 의 자리로 센 Σ\|실제 − 목표\| 다(§6.3 표의 'floor 만 8.1%p' 는 잔여 현금을 빼고 센 값이라 같은 정의로는 16.2%p). 호가 없음 · 역전 · 직전 종가 ±5% 이탈 종목은 수량 고정 + 경고, 그 몫은 다른 종목으로 몰지 않고 현금으로 남긴다
+  - **실행 안전장치** — 지정가(매도는 매수호가, 매수는 매도호가, 누적 잔량이 수량을 덮는 호가) · `kis_api.sell_limit_order` 추가 · 주문마다 **체결 + 취소 == 주문 ∧ 미체결 0** 일 때만 확정, 아니면 잔량 취소 → 취소 반영 확인 → 새 호가로 재주문(최대 3회) · **확인 못 한 체결은 가정하지 않고 intent(주문번호 포함)를 남긴 채 멈춤**(09-30 재현) · 주문 직전 intent write-ahead, 체결 반영과 같은 쓰기에서 해제 · `KisApiError` 시 intent 유지 · 원장 원자적 저장 · `fcntl` 잠금 · 매도 체결 후 **실제 매도 대금으로 매수 재계산**(매도 금지) · 주문 직전 가격 ±5% · 주문가능현금 · 최대매수수량 재확인 · 실행 전후 계좌 대조(불일치 시 중단 · 자동 보정 없음) · 같은 달 완료 후 재실행 거부(미완료는 허용) · init 시 계좌에 유니버스 종목이 있으면 거부
+  - **실계좌 dry-run (주문 없음, 임시 원장)** — `init` 이 **계좌 주문가능현금 1,054,492원 < 300만** 으로 거부됐다(KODEX 인버스 정리 전). 계획 검토용 임시 원장으로 `plan` 을 돌리면 11-20 종가 기준 **K · N · G 모두 200일선 아래**(KODEX 200 76,210 / 101,594 · 나스닥100 155,220 / 177,785 · 금 19,815 / 25,123) → **국채10년 58.1% + 단기채권 41.9%** = 16주 + 11주, 잔여 2,030원, 오차 0.7%p. 실시간 조회 경로와 장기 캐시 일봉이 같은 종가 · 같은 비중(소수 6자리)을 낸다
+  - 회귀 **101건** ([scripts/_test_rebalance.py](scripts/_test_rebalance.py) — strategy · 백테스트 동일성 · planner(무작위 1,000건 현금 초과 없음 포함) · ledger · executor 가짜 브로커(전량 · 부분 체결 재주문 · 3회 포기 · 미확인 체결 · 취소 행 미반영 · 늦은 체결 주문번호 정산 · 살아 있는 이전 주문 거부 · 매도 대금 재계산 · 주문가능금액 축소 · `KisApiError` · 실행 후 대조) · 가드). **변이 22종을 넣으면 전부 실패**(바이트코드 캐시 끔). 처음 돌렸을 때 4종이 살아남아(넓은 스프레드 floor · 취소 행 등식 · 주문 직전 ±5% · 주문가능금액) 그 경로를 직접 겨냥하는 테스트를 추가했다. 기존 게이트 회귀 14종 통과 · Python 3.11 compile 통과
+  - 재현: `python -m scripts.rebalance [--ledger PATH] status|plan` · `PYTHONDONTWRITEBYTECODE=1 python -m scripts._test_rebalance`
 
 ## 다음 작업 후보
 
 > **2026-11-22 단기 매매 운영 종료** — 아래 단기 매매 · 운영 서버 관련 미완 항목은 모두 중단됐다(근거는 진행 상태 마지막 항목). 남은 방향은 **저회전 자산배분**이다.
 
-- [ ] **월 리밸런싱 모듈** — 설계: [docs/rebalance-design.md](docs/rebalance-design.md) (새 세션은 이 문서부터 읽는다). 정적 4자산 또는 역변동성 + 200일선 중 택1(사용자 결정 대기). 연 12회 매매라 상시 서버 없이 로컬에서 월 1회 실행으로 충분하다. `kis_api` 주문 · 체결 조회 · throttle 을 재사용. 세제 혜택 계좌(ISA · 연금저축/IRP — 연금계좌는 인버스·레버리지 불가) 운용 여부를 먼저 정한다
+- [ ] **월 리밸런싱 모듈 — 남은 단계** (1~3단계 완료, 위 진행 상태 참조). 설계: [docs/rebalance-design.md](docs/rebalance-design.md)
+  - [ ] **4. 모의투자 왕복** — `config.IS_MOCK=True` · 평일 정규장에 `--ledger` 임시 원장으로 `init` → `execute` 전체 왕복. V2(`sell_limit_order` 주문 · 취소 · 체결 조회 1주 왕복)와 **매도 대금이 당일 `주문가능현금` 에 바로 잡히는지**를 함께 확인한다
+  - [ ] **5. 실계좌 첫 실행** — 계좌 주문가능현금을 300만 이상으로 만든 뒤(KODEX 인버스 정리) 사용자가 직접 `init --capital 3000000` → 12-01(첫 거래일) 장중 `execute`. 체결 결과와 원장을 함께 검증하고 여기에 기록
+  - [ ] **V4 저가 대체 ETF** — N(주당 15만원대)이 정수 주 오차의 최대 원인이다. 같은 나스닥100 추종 저가 ETF 의 추적 지수 · 일봉 상관 ≥ 0.99 확인 후 `trade_code` 만 바꾼다(신호는 133690 유지)
+  - [ ] (v2 후보) 허용 오차 밴드 백테스트 · 대시보드 표시 · 실행 알림 · 월초 리마인더 · 세후 비교(일반 계좌 15.4% vs ISA/연금)
 
 - [x] ~~**🔴 운영(AWS) 배포 버전·설정 확인**~~ (2026-09-20 완료 — 위 진행 상태 참조). 운영 대시보드(`http://3.37.17.19:8501`)의 Streamlit 렌더 트리를 **조회 전용**으로 받아(WebSocket `/_stcore/stream` → `ForwardMsg` 파싱, 위젯 조작 없음) 적용값을 직접 읽었다.
   - **런타임 동작은 현재 HEAD 와 같다** — "청산선 기준 σ 는 1.93%(min(20일, 5일))" caption 이 살아 있어 `96020eb`(09-01) 배포가 확인되고, 그 이후 `core/`·`ui/` 변경은 `6438be8` 의 **주석 추가뿐**이라 동작 차이가 없다. 판정 시각도 `2026-09-18 09:00:13` 로 찍혀 개장 직후 재판정(`660cae9`)까지 살아 있다
@@ -646,6 +659,12 @@ stock_trader/
 │   ├── etf_universe.py  # 단기 매매 ETF 유니버스 (방향별 후보 + 대체 ETF 우선순위)
 │   ├── market_direction.py  # 장 전 시장 방향 판정 (지수 일봉 추세 + 장전 예상체결가 갭)
 │   ├── short_term.py    # 일 단위 ETF 방향 매매 — EtfDayTradeStrategy + 자체 원장·슬롯 헬퍼
+│   ├── rebalance/       # 월 리밸런싱 (docs/rebalance-design.md)
+│   │   ├── universe.py      # 자산 키 → 신호 · 주문 종목 (K N G B + C)
+│   │   ├── strategy.py      # 목표 비중 순수 함수 — 백테스트 _check_alloc_long 과 같은 코드
+│   │   ├── planner.py       # 정수 주 주문 계획 순수 함수 (floor + 탐욕 보정 · 매도 먼저)
+│   │   ├── ledger.py        # 슬리브 원장 data/rebalance.json — 원자적 저장 · intent · 계좌 대조
+│   │   └── executor.py      # 지정가 주문 · 체결 확인 · 잔량 취소 · 재주문 · 원장 반영
 │   └── strategy/
 │       ├── base.py                        # BuyStrategy / SellStrategy ABC
 │       ├── _activate.py                   # 전략 레지스트리 + 활성 전략 팩토리 (settings.json 반영)
@@ -668,6 +687,8 @@ stock_trader/
 ├── scripts/             # 전략 검증 도구 (조회 전용 — 주문 없음)
 │   ├── boot_notify.py        # 부팅 알림 — 대시보드 주소(공인 IP) 이메일(SNS)·텔레그램 + 코드 갱신 결과 + 휴장일 자동 종료
 │   ├── update_code.py        # 부팅 시 코드 갱신 — origin/main 을 서버 Python 회귀 테스트로 검증한 뒤에만 ff 반영
+│   ├── rebalance.py          # 🔴 월 리밸런싱 CLI (init · status · plan · execute) — execute 만 주문을 낸다(y 확인 필수)
+│   ├── _test_rebalance.py    # 리밸런싱 회귀 (가짜 브로커, API 불필요)
 │   ├── _test_direction.py    # 방향 판정 순수 로직 회귀 테스트 (API 불필요)
 │   ├── _check_weights.py     # 신호별 적중률·상관·포화율
 │   ├── _check_reversion.py   # 평균회귀 검증 + 무작위 가중치 한계효과
@@ -688,6 +709,7 @@ stock_trader/
 │   ├── trader.log       # 트레이더 실행 로그 (자동 생성)
 │   └── startup.log      # 프로세스 시작 출력 (자동 생성)
 ├── data/
+│   ├── rebalance.json       # 리밸런싱 슬리브 원장 (init 으로 생성 — 현금 · 보유 · intent · 이력)
 │   ├── buy_candidates.json  # 매수 후보 탐색 결과 (시작 시 자동 생성)
 │   ├── peak_prices.json     # 종목별 최고가 (재시작 시 복원용)
 │   └── trade_history.json   # 매수/매도 거래 이력

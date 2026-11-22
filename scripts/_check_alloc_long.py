@@ -13,6 +13,7 @@ C=KODEX 단기채권(현금 대용). 공통 상장일 이후만 쓴다.
 import math
 import statistics as st
 
+from core.rebalance import strategy as rstrat
 from scripts._long_history import load, stats
 
 CODES = dict(K="069500", N="133690", G="132030", B="148070", C="153130")
@@ -78,27 +79,30 @@ def main() -> None:
             return {best: 1} if max(a, b) > c else {"B": 1}
         return fn
 
+    # 운용 후보 두 전략(역변동성 + 200일선 · 정적)은 실거래 모듈 `core/rebalance/strategy.py` 를
+    # 그대로 부른다 — 백테스트와 실거래가 다른 코드를 쓰면 검증이 실거래를 대변하지 못한다.
+    # 리팩터링 전후 출력이 소수점까지 같다(`_test_rebalance` 가 확인).
+    def closes_at(i):
+        return {k: px[k][:i + 1] for k in CODES}
+
     def inverse_vol(i):
-        vs = {k: vol(k, i, 60) for k in "KNGB"}
-        if any(v is None for v in vs.values()):
+        try:
+            return rstrat.inverse_vol_weights(closes_at(i))
+        except rstrat.InsufficientData:
             return {"C": 1}
-        inv = {k: 1 / v for k, v in vs.items()}
-        s = sum(inv.values())
-        return {k: x / s for k, x in inv.items()}
 
     def inverse_vol_trend(i):
-        w = inverse_vol(i)
-        for k in list(w):
-            m = ma(k, i, 200) if k != "C" else None
-            if m and px[k][i] < m:
-                w["C"] = w.get("C", 0) + w.pop(k)
-        return w
+        # 200일선 판정 전(warm-up)에는 필터 없이 역변동성만 — 백테스트 전용 처리다.
+        # 실거래는 이 구간에서 `InsufficientData` 로 실행을 거부한다.
+        if i < rstrat.MA_WINDOW:
+            return inverse_vol(i)
+        return rstrat.target_weights(rstrat.IVOL_TREND, closes_at(i))
 
     S = {"코스피200 매수보유": run(lambda i: {"K": 1})}
     for n in (60, 120, 200):
         S[f"코스피200 + {n}일선 필터(일간)"] = run(trend(n), "D")
     S["코스피200 변동성 타기팅 15%(주간)"] = run(vol_target, "W")
-    S["정적 4자산 K30/N30/G20/B20"] = run(lambda i: {"K": .3, "N": .3, "G": .2, "B": .2})
+    S["정적 4자산 K30/N30/G20/B20"] = run(lambda i: rstrat.target_weights(rstrat.STATIC))
     for n in (126, 189, 252):
         S[f"듀얼 모멘텀 K/N→B, {n}일"] = run(dual_momentum(n))
     S["역변동성 4자산"] = run(inverse_vol)
