@@ -101,3 +101,41 @@ SHORT_TERM_EXIT_MODE = "vol"
 #
 # 0 이면 사이징을 끄고 자금 풀 전액으로 진입한다(이전 동작).
 SHORT_TERM_VOL_TARGET_PCT = 3.0
+
+# ── 월 리밸런싱 (저회전 자산배분, docs/rebalance-design.md) ───────────────────
+#
+# 단기 매매는 18년 표본 외에서 우위가 없어 2026-11-22 운영을 종료했다. 남은 방향은 상관 낮은
+# 자산을 섞어 σ 를 줄이고 회전을 연 12회로 낮추는 것이다(`scripts/_check_alloc_long.py`).
+#   ivol_trend  역변동성 4자산 + 200일선   CAGR +6.5% · Sharpe 1.33 · MDD  -9.1%  ← 기본 (D1)
+#   static      정적 K30/N30/G20/B20        CAGR +10.3% · Sharpe 0.91 · MDD -25.9%
+# 기본값은 init 때만 쓰이고, 이후에는 원장(`data/rebalance.json`)의 `strategy` 가 우선한다.
+REBALANCE_STRATEGY = "ivol_trend"
+
+# 매매 금액이 이보다 작으면 생략 — 회전 비용 절감. 허용 오차 밴드는 백테스트에 없어 v1 에 넣지 않는다.
+REBALANCE_MIN_ORDER_KRW = 50_000
+
+# 종목당 지정가 주문 횟수 상한. 부분 체결 → 잔량 취소 확인 → 새 호가로 재주문. 그래도 남으면
+# 보고만 하고 넘어간다(같은 달 재실행 또는 다음 달에 반영).
+REBALANCE_MAX_ROUNDS = 3
+
+# 주문 단가가 직전 종가 대비 이 % 를 벗어나면 그 종목은 중단 — 분배락 · 거래정지 · 호가 공백.
+REBALANCE_PRICE_DEVIATION_PCT = 5.0
+
+# 주문을 낼 수 있는 시각 창(개장 · 마감 동시호가 회피)과 권장 실행 창(D4: 첫 거래일 09:30~10:30).
+# 권장 창 밖은 경고만 한다.
+REBALANCE_WINDOW = ("09:05", "15:10")
+REBALANCE_RECOMMENDED_WINDOW = ("09:30", "10:30")
+
+# 정수 주 비중 오차(Σ|실제 − 목표|, 잔여 현금 포함)가 이 값을 넘으면 계획에 경고를 단다.
+REBALANCE_WEIGHT_ERROR_WARN = 0.05
+
+# 매수 계획에서 수수료로 남겨 두는 비율, 그리고 체결 조회가 제비용을 이 주문에 귀속하지 못할 때
+# (같은 종목 같은 날 여러 주문) 원장에 반영하는 추정 수수료율. KIS 온라인 ETF 수수료(약 0.015%)보다
+# 보수적으로 잡아 슬리브 현금이 실제보다 커지지 않게 한다.
+REBALANCE_FEE_RATE = 0.0005
+
+# 주문 직전 기록한 의도(intent)를 잔고로 정산하지 못했을 때 '미체결' 로 보고 정리하기까지의 시간.
+REBALANCE_INTENT_TTL_SEC = 600
+
+# 신호 계산용 일봉 조회 시작 — 실행일 기준 달력 일수. 200일선 + 60일 σ 에 201거래일이 필요하다.
+REBALANCE_HISTORY_DAYS = 430

@@ -1025,6 +1025,29 @@ def buy_limit_order(stock_code: str, qty: int, price: float) -> dict:
     return result
 
 
+def sell_limit_order(stock_code: str, qty: int, price: float) -> dict:
+    """지정가 매도 주문 (`buy_limit_order` 와 같은 모양, 매도 tr_id 는 `sell_market_order` 의 것).
+
+    거래대금이 작은 ETF(금 · 채권 등)는 호가 스프레드가 넓어 시장가 매도의 슬리피지가 크다.
+    매수호가(즉시 체결 가능한 가격)에 걸고, 체결 확인 후 잔량은 취소하는 흐름과 함께 쓴다.
+    """
+    url = f"{BASE_URL}/uapi/domestic-stock/v1/trading/order-cash"
+    tr_id = "VTTC0801U" if IS_MOCK else "TTTC0801U"
+
+    body = {
+        "CANO": ACCT_PREFIX,
+        "ACNT_PRDT_CD": ACCT_SUFFIX,
+        "PDNO": stock_code,
+        "ORD_DVSN": "00",   # 00 = 지정가
+        "ORD_QTY": str(int(qty)),
+        "ORD_UNPR": str(int(price)),
+    }
+
+    result = _request("POST", url, tr_id, json_body=body)
+    _invalidate_balance_cache()
+    return result
+
+
 def cancel_order(order_no: str, org_no: str, qty: int = 0, all_remaining: bool = True) -> dict:
     """미체결 주문 취소 (`order-rvsecncl`, 정정취소주문).
 
