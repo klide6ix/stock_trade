@@ -2,6 +2,7 @@
 
     python -m scripts.rebalance init --capital 3000000 [--strategy ivol_trend|static]
     python -m scripts.rebalance deposit --amount 500000   # 슬리브에 현금 추가 (다음 execute 에 투자)
+    python -m scripts.rebalance dividend --amount 41000 [--code 148070]   # ETF 분배금(세후) 재투자 기록
     python -m scripts.rebalance status     # 원장 · 계좌 대조 · 현재 비중 vs 목표
     python -m scripts.rebalance plan       # 목표 비중 · 주문 계획 · 오차 · 경고 (주문 없음)
     python -m scripts.rebalance execute    # plan 출력 → y 확인 → 매도 → 매수 → 기록
@@ -81,6 +82,19 @@ def print_plan(plan: Plan, title: str = "주문 계획") -> None:
 def print_blockers(items: list[str]) -> None:
     for b in items:
         print(f"  ⛔ {b}")
+
+
+def dividend_notes(ledger: dict) -> list[str]:
+    """`plan` · `execute` 전 안내 — 분배금은 기록하지 않으면 계좌 현금으로 조용히 남는다(오류도 안 난다)."""
+    since = lg.last_run_date(ledger)
+    recent = lg.dividends_since(ledger, since) if since else lg.dividends(ledger)
+    if recent:
+        got = ", ".join(f"{d['date']} {d.get('code') or '-'} {_won(d['amount'])}원" for d in recent)
+        head = f"{since} 이후 기록된 분배금 {len(recent)}건 ({got})"
+    else:
+        head = f"{since or '시작'} 이후 기록된 분배금 없음"
+    return [f"{head} — 증권 앱 거래내역에서 분배금 입금을 확인하고, 빠진 것은 "
+            f"`dividend --amount <세후 실수령액> --code <종목>` 으로 기록한 뒤 실행한다"]
 
 
 def timing_notes(now: datetime) -> list[str]:
@@ -168,6 +182,42 @@ def cmd_deposit(args) -> int:
         return 0
 
 
+def cmd_dividend(args) -> int:
+    """분배금(세후 실수령액) 재투자 기록 — 슬리브 현금 증가, 총 투입액은 그대로(수익으로 집계). 주문 없음."""
+    if not args.amount > 0:
+        print(f"⛔ 분배금은 양수여야 한다: {args.amount}")
+        return 1
+    if args.code and args.code not in {s.trade_code for s in UNIVERSE.values()}:
+        print(f"⛔ 유니버스 밖 종목: {args.code} (가능: {', '.join(s.trade_code for s in UNIVERSE.values())})")
+        return 1
+    with lg.run_lock():
+        now = datetime.now()
+        L = lg.load(args.ledger)
+        if L is None:
+            raise lg.LedgerError(f"원장이 없다: {args.ledger} — 먼저 `init` 을 실행한다")
+        dup = lg.duplicate_dividend(L, args.amount, args.code, now=now)
+        if dup and not args.allow_duplicate:
+            print(f"⛔ 같은 종목 · 같은 금액이 {dup['date']} 에 이미 기록됐다 — 중복 입력 의심. "
+                  f"실제로 두 번 받았다면 --allow-duplicate 로 다시 실행한다")
+            return 1
+        orderable = float(api.get_orderable_cash(UNIVERSE["K"].trade_code)["주문가능현금"])
+        new_cash = float(L["cash"]) + args.amount
+        if new_cash > orderable:
+            print(f"⛔ 기록 후 슬리브 현금 {_won(new_cash)}원 > 계좌 주문가능현금 {_won(orderable)}원 — "
+                  f"분배금이 계좌에 들어온 뒤 기록한다(금액 확인)")
+            return 1
+        L2 = lg.record_dividend(L, args.amount, args.code, now=now)
+        lg.save(L2, args.ledger)
+        name = next((s.name for s in UNIVERSE.values() if s.trade_code == args.code), "종목 미지정")
+        log(f"[리밸런싱] 분배금 기록 {_won(args.amount)}원 ({name}) — 슬리브 현금 {_won(L['cash'])} → "
+            f"{_won(L2['cash'])}원 ({args.ledger})")
+        print(f"✅ 분배금 {_won(args.amount)}원 기록 ({name}) — 슬리브 현금 {_won(L['cash'])} → {_won(L2['cash'])}원 · "
+              f"누적 분배금 {_won(lg.dividends_total(L2))}원 (총 투입액은 그대로 — 수익으로 집계)")
+        block = lg.run_block_reason(L2, date.today())
+        print(f"  ℹ️  {block} — 다음 달 execute 때 재투자된다" if block else "  다음: plan 으로 확인 → execute 로 재투자")
+        return 0
+
+
 def cmd_status(args) -> int:
     today, now = date.today(), datetime.now()
     snap = ex.prepare(args.ledger, today, now, with_plan=False)
@@ -187,7 +237,9 @@ def cmd_status(args) -> int:
         n_dep = len(lg.deposits(L))
         print(f"\n■ 성과 — 평가액 {_won(equity)}원 · 총 투입 {_won(invested)}원 "
               f"(시작 {_won(L['capital_base'])} + 입금 {n_dep}회 {_won(invested - float(L['capital_base']))})")
-        print(f"  평가손익 {equity - invested:+,.0f}원 · 시간가중 수익률 {lg.time_weighted_return(L, equity) * 100:+.2f}%"
+        n_div = len(lg.dividends(L))
+        print(f"  평가손익 {equity - invested:+,.0f}원 (분배금 {n_div}회 {_won(lg.dividends_total(L))}원 포함) · "
+              f"시간가중 수익률 {lg.time_weighted_return(L, equity) * 100:+.2f}%"
               + (f"  ⚠️ 평가 단가 없음: {unpriced(pos, snap.quotes)}" if unpriced(pos, snap.quotes) else ""))
         print("\n■ 현재 비중 vs 목표")
         for k in KEYS:
@@ -195,6 +247,8 @@ def cmd_status(args) -> int:
         print(f"  - {_pad('슬리브 현금', 20)} 현재 {_pct(cur['cash'])} · 목표 {_pct(0.0)}")
     for d in lg.deposits(L)[-3:]:
         print(f"  입금 {d['date']} {_won(d['amount'])}원 (직전 평가액 {_won(d['equity_before'])}원)")
+    for d in lg.dividends(L)[-3:]:
+        print(f"  분배금 {d['date']} {d.get('code') or '-'} {_won(d['amount'])}원")
     for h in (L.get("history") or [])[-3:]:
         print(f"  이력 {h['date']} {h['status']} · 거래 {len(h['trades'])}건 · 오차 {h['weight_error'] * 100:.1f}%p")
     return 0
@@ -213,7 +267,7 @@ def cmd_plan(args) -> int:
         print_blockers(b)
         if m:
             print(f"  ℹ️  지금 execute 하면 거부된다: {m} (호가가 장중 값이 아닐 수 있다)")
-    for n in timing_notes(now):
+    for n in timing_notes(now) + dividend_notes(snap.ledger):
         print(f"  ℹ️  {n}")
     print("\n(dry-run — 주문 없음)")
     return 0
@@ -231,7 +285,7 @@ def cmd_execute(args) -> int:
             print("\n■ 실행 거부")
             print_blockers(b)
             return 1
-        for n in timing_notes(now):
+        for n in timing_notes(now) + dividend_notes(snap.ledger):
             print(f"  ℹ️  {n}")
         mode = "모의투자" if config.IS_MOCK else "🔴 실전투자"
         answer = input(f"\n[{mode}] 위 계획대로 주문할까요? 매도 → 매수 계획 재계산 → 매수 순서입니다. (y/N) ").strip()
@@ -262,12 +316,16 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--strategy", default=config.REBALANCE_STRATEGY, choices=rs.STRATEGIES)
     d = sub.add_parser("deposit", help="슬리브에 현금 추가 (주문 없음)")
     d.add_argument("--amount", type=float, required=True)
+    v = sub.add_parser("dividend", help="ETF 분배금(세후) 재투자 기록 (주문 없음)")
+    v.add_argument("--amount", type=float, required=True, help="세후 실수령액")
+    v.add_argument("--code", default=None, help="분배한 종목코드 (선택)")
+    v.add_argument("--allow-duplicate", action="store_true", help="같은 종목 · 금액 60일 내 재기록 허용")
     sub.add_parser("status", help="원장 · 대조 · 비중 · 성과")
     sub.add_parser("plan", help="주문 계획 (dry-run)")
     sub.add_parser("execute", help="주문 실행 (확인 프롬프트)")
     args = p.parse_args(argv)
     try:
-        return {"init": cmd_init, "deposit": cmd_deposit, "status": cmd_status, "plan": cmd_plan, "execute": cmd_execute}[args.cmd](args)
+        return {"init": cmd_init, "deposit": cmd_deposit, "dividend": cmd_dividend, "status": cmd_status, "plan": cmd_plan, "execute": cmd_execute}[args.cmd](args)
     except lg.LedgerError as e:
         print(f"⛔ {e}")
         return 1

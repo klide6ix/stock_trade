@@ -222,6 +222,7 @@ config.py        REBALANCE_* 기본값(전략, 최소 주문액, 재주문 횟�
 ```
 python -m scripts.rebalance init --capital 3000000 --strategy ivol_trend
 python -m scripts.rebalance deposit --amount 500000   # (v1.1 추가) 슬리브 현금 추가 — 다음 execute 에 투자
+python -m scripts.rebalance dividend --amount 41000 --code 148070   # (v1.1 추가) ETF 분배금(세후) 재투자 기록 — 수익으로 집계
 python -m scripts.rebalance status          # 원장 · 계좌 대조 · 현재 비중 vs 목표
 python -m scripts.rebalance plan            # 목표 비중 · 주문 계획 · 오차 · 경고 (주문 없음)
 python -m scripts.rebalance execute         # plan 출력 → y 확인 → 매도 → 매수 → 기록

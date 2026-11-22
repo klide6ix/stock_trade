@@ -12,6 +12,8 @@
   6. 가드      — 시각 창 · 휴장일 · 주문가 ±5%
   7. 입금      — 슬리브 현금 · 이력 · 시간가중 수익률 · 구버전 원장 · CLI 거부 조건(대조 불일치 · intent ·
                  평가 단가 없음 · 주문가능현금 초과 · 0 이하) · 같은 달 완료 후 안내
+  8. 분배금    — 슬리브 현금 증가 · 총 투입액 불변(수익으로 집계) · TWR · 중복 입력 거부 · 유니버스 밖 종목 ·
+                 주문가능현금 초과 · plan/execute 전 누락 안내
 
 실행: `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m scripts._test_rebalance`
 """
@@ -725,6 +727,79 @@ L_done = lg.record_run(L_dec, today=date(2027, 1, 4), status=lg.STATUS_COMPLETE,
 rc, saved, _ = run_deposit(L_done, 500_000)
 check("같은 달 완료 후 입금도 기록은 된다 (투자는 다음 달)", rc == 0 and saved["cash"] == L_done["cash"] + 500_000
       and lg.run_block_reason(saved, date(2027, 1, 4)) != "")
+
+# ── 8. 분배금 ─────────────────────────────────────────────────────────────────
+print("── 8. 분배금 ──")
+t_div = datetime(2027, 1, 31, 10, 0)
+L_v = lg.record_dividend(L_dec, 41_000, CODE["B"], now=t_div)
+check("분배금 → 슬리브 현금 증가 · 이력", L_v["cash"] == L_dec["cash"] + 41_000 and L_v["dividends"] == [
+    {"date": "2027-01-31", "at": "2027-01-31T10:00:00", "amount": 41_000.0, "code": CODE["B"]}])
+check("분배금은 총 투입액에 넣지 않는다", lg.total_contributed(L_v) == lg.total_contributed(L_dec) == 3_000_000)
+check("입력 원장 불변", not L_dec.get("dividends"))
+L0v = lg.record_dividend(lg.new_ledger(3_000_000, rs.STATIC), 30_000, None, now=t_div)
+check("분배금은 수익으로 집계 (TWR +1%, 입금이면 0%)", abs(lg.time_weighted_return(L0v, 3_030_000) - 0.01) < 1e-12
+      and abs(lg.time_weighted_return(lg.deposit(lg.new_ledger(3e6, rs.STATIC), 30_000, 3e6, now=t_div), 3_030_000)) < 1e-12)
+L0vd = lg.deposit(L0v, 500_000, 3_030_000, now=t_div + timedelta(days=1))
+check("분배금 후 입금 — 분배 수익은 TWR 에 남는다", abs(lg.time_weighted_return(L0vd, 3_530_000) - 0.01) < 1e-12)
+check("누적 분배금", lg.dividends_total(lg.record_dividend(L_v, 9_000, CODE["C"], now=t_div)) == 50_000)
+for bad in (0, -5):
+    try:
+        lg.record_dividend(L_dec, bad)
+        check(f"분배금 {bad} → ValueError", False)
+    except ValueError:
+        check(f"분배금 {bad} → ValueError", True)
+try:
+    lg.record_dividend(L_dec, 1_000, "005930")
+    check("유니버스 밖 종목 → ValueError", False)
+except ValueError:
+    check("유니버스 밖 종목 → ValueError", True)
+check("구버전 원장(dividends 없음) 호환", lg.dividends_total(old) == 0 and lg.record_dividend(old, 1)["dividends"][0]["amount"] == 1.0)
+
+check("중복: 같은 종목 · 금액 · 60일 안 → 감지", lg.duplicate_dividend(L_v, 41_000, CODE["B"], now=t_div + timedelta(days=59)))
+check("중복 아님: 61일 뒤 (다음 분기 같은 금액)", lg.duplicate_dividend(L_v, 41_000, CODE["B"], now=t_div + timedelta(days=61)) is None)
+check("중복 아님: 다른 종목 · 다른 금액", lg.duplicate_dividend(L_v, 41_000, CODE["C"], now=t_div) is None
+      and lg.duplicate_dividend(L_v, 41_001, CODE["B"], now=t_div) is None)
+
+
+def run_dividend(ledger, args_, *, orderable=10 ** 9, today=date(2027, 2, 1)):
+    d = tempfile.mkdtemp(prefix="rebal_div_")
+    path_ = os.path.join(d, "rebalance.json")
+    lg.save(ledger, path_)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(api, "get_orderable_cash", lambda *a, **k: {"주문가능현금": orderable}))
+        stack.enter_context(patch.object(lg, "LOCK_FILE", os.path.join(d, ".lock")))
+        stack.enter_context(patch.object(cli, "log", lambda m: None))
+        stack.enter_context(patch.object(cli, "date", type("D", (), {"today": staticmethod(lambda: today)})))
+        stack.enter_context(patch("builtins.print", lambda *a, **k: None))
+        rc = cli.main(["--ledger", path_, "dividend"] + args_)
+    return rc, lg.load(path_)
+
+
+rc, saved = run_dividend(L_dec, ["--amount", "41000", "--code", CODE["B"]])
+check("CLI 분배금 기록 성공", rc == 0 and saved["cash"] == L_dec["cash"] + 41_000 and saved["dividends"][0]["code"] == CODE["B"]
+      and saved["positions"] == L_dec["positions"] and lg.total_contributed(saved) == lg.total_contributed(L_dec))
+rc, saved2 = run_dividend(saved, ["--amount", "41000", "--code", CODE["B"]])
+check("CLI 같은 분배금 재입력 → 거부 · 원장 불변", rc == 1 and saved2 == saved)
+rc, saved3 = run_dividend(saved, ["--amount", "41000", "--code", CODE["B"], "--allow-duplicate"])
+check("--allow-duplicate → 기록", rc == 0 and len(saved3["dividends"]) == 2)
+rc, saved = run_dividend(L_dec, ["--amount", "41000"], orderable=L_dec["cash"] + 40_999)
+check("기록 후 슬리브 현금 > 주문가능현금 → 거부", rc == 1 and saved == L_dec)
+rc, saved = run_dividend(L_dec, ["--amount", "41000", "--code", "005930"])
+check("CLI 유니버스 밖 종목 → 거부", rc == 1 and saved == L_dec)
+rc, saved = run_dividend(L_dec, ["--amount", "0"])
+check("CLI 분배금 0 → 거부", rc == 1 and saved == L_dec)
+
+L_run = lg.record_run(L_dec, today=date(2027, 1, 4), status=lg.STATUS_COMPLETE, equity_before=3e6, weights={},
+                      trades=[], weight_error=0.0)
+notes_none = cli.dividend_notes(L_run)
+check("안내: 지난 실행 이후 기록 없음 → 확인 요청", len(notes_none) == 1 and "2027-01-04 이후 기록된 분배금 없음" in notes_none[0]
+      and "dividend --amount" in notes_none[0], notes_none[0][:60])
+L_run_v = lg.record_dividend(L_run, 41_000, CODE["B"], now=t_div)
+L_run_v = lg.record_dividend(L_run_v, 7_000, CODE["C"], now=datetime(2026, 12, 20))   # 지난 실행 전 기록은 제외
+notes_some = cli.dividend_notes(L_run_v)
+check("안내: 지난 실행 이후 기록만 보인다", "1건" in notes_some[0] and "41,000원" in notes_some[0] and "7,000" not in notes_some[0],
+      notes_some[0][:80])
+check("이력 없으면 원장 생성일 기준", lg.last_run_date(lg.new_ledger(1, rs.STATIC, today=date(2026, 12, 1))) == "2026-12-01")
 
 print()
 if fails:

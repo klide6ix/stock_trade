@@ -56,6 +56,7 @@ def new_ledger(capital: float, strategy: str, today: date | None = None) -> dict
         "last_status": None,
         "created": (today or date.today()).isoformat(),
         "deposits": [],
+        "dividends": [],
         "history": [],
     }
 
@@ -182,6 +183,66 @@ def time_weighted_return(ledger: dict[str, Any], equity_now: float) -> float:
         growth *= float(d["equity_before"]) / base
         base = float(d["equity_before"]) + float(d["amount"])
     return growth * (equity_now / base) - 1
+
+
+# ── 분배금 ────────────────────────────────────────────────────────────────────
+#
+# ETF 분배금은 계좌 현금으로 들어오고 슬리브 원장은 모른다. 기록하지 않으면 재투자되지 않아 복리가 샌다
+# (2023-11~2026-11 분배금 효과: 국고채10년 연 3.36% · 단기채권 1.14% · KODEX 200 1.80%). 백테스트는
+# 수정주가라 세전 즉시 재투자를 가정한다 — 실제는 세후 실수령액을 다음 리밸런싱에 함께 넣는다.
+# 입금(`deposit`)과 달리 **총 투입액에 넣지 않는다** — 그래서 평가액이 늘어난 만큼 수익으로 잡히고,
+# 시간가중 수익률도 구간을 나누지 않는다(분배락으로 깎인 평가액을 되돌리는 것이다).
+
+DUPLICATE_DIVIDEND_DAYS = 60
+
+
+def dividends(ledger: dict[str, Any]) -> list[dict]:
+    return list(ledger.get("dividends") or [])
+
+
+def dividends_total(ledger: dict[str, Any]) -> float:
+    return sum(float(d["amount"]) for d in dividends(ledger))
+
+
+def duplicate_dividend(ledger: dict[str, Any], amount: float, code: str | None,
+                       now: datetime | None = None, days: int = DUPLICATE_DIVIDEND_DAYS) -> dict | None:
+    """같은 종목 · 같은 금액이 `days` 일 안에 이미 기록돼 있으면 그 기록 (중복 입력 의심)."""
+    now = now or datetime.now()
+    for d in reversed(dividends(ledger)):
+        try:
+            at = datetime.fromisoformat(str(d.get("at")))
+        except (TypeError, ValueError):
+            continue
+        if (now - at).days < days and float(d["amount"]) == float(amount) and (d.get("code") or None) == (code or None):
+            return d
+    return None
+
+
+def record_dividend(ledger: dict[str, Any], amount: float, code: str | None = None,
+                    now: datetime | None = None) -> dict[str, Any]:
+    """분배금(세후 실수령액)을 슬리브 현금에 더한다. `code` 는 분배한 종목(선택)."""
+    if not amount > 0:
+        raise ValueError(f"분배금은 양수여야 한다: {amount}")
+    if code is not None and code not in trade_codes():
+        raise ValueError(f"유니버스 밖 종목: {code}")
+    now = now or datetime.now()
+    out = copy.deepcopy(ledger)
+    out["cash"] = round(float(out["cash"]) + float(amount), 2)
+    out.setdefault("dividends", []).append({
+        "date": now.date().isoformat(), "at": now.isoformat(timespec="seconds"),
+        "amount": float(amount), "code": code,
+    })
+    return out
+
+
+def last_run_date(ledger: dict[str, Any]) -> str:
+    """마지막 실행일(이력이 없으면 원장 생성일) — 분배금 누락 확인 기준."""
+    hist = ledger.get("history") or []
+    return hist[-1].get("date", "") if hist else str(ledger.get("created") or "")
+
+
+def dividends_since(ledger: dict[str, Any], since: str) -> list[dict]:
+    return [d for d in dividends(ledger) if str(d.get("date", "")) >= since]
 
 
 # ── intent (write-ahead) ──────────────────────────────────────────────────────
