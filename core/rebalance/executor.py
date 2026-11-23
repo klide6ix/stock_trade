@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+import calendar
 import math
 import time
 from dataclasses import dataclass, field
@@ -70,6 +71,19 @@ def market_block_reason(now: datetime) -> str:
         lo, hi = config.REBALANCE_WINDOW
         return f"주문 시각 창 {lo}~{hi} 밖이다 (현재 {now:%H:%M}) — 개장 · 마감 동시호가 회피"
     return ""
+
+
+def month_position(day: date, open_day: Callable[[date], bool] | None = None) -> tuple[bool, bool]:
+    """(이달 첫 거래일인가, 이달 마지막 거래일인가) — 휴장일 달력 기준.
+
+    달력은 조회일부터 약 24일치를 받으므로 그달 남은 날은 대개 알고 있다. 모르는 평일은 개장으로 본다
+    (`is_open_day` 규칙) — 그래서 판정이 틀리면 '마지막 거래일이 아니다' 쪽으로 틀린다(안내가 하나 더 뜰 뿐).
+    """
+    open_day = open_day or is_open_day
+    last_dom = calendar.monthrange(day.year, day.month)[1]
+    earlier = (date(day.year, day.month, d) for d in range(1, day.day))
+    later = (date(day.year, day.month, d) for d in range(day.day + 1, last_dom + 1))
+    return not any(open_day(d) for d in earlier), not any(open_day(d) for d in later)
 
 
 # ── 데이터 ────────────────────────────────────────────────────────────────────

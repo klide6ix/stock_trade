@@ -14,6 +14,8 @@
                  평가 단가 없음 · 주문가능현금 초과 · 0 이하) · 같은 달 완료 후 안내
   8. 분배금    — 슬리브 현금 증가 · 총 투입액 불변(수익으로 집계) · TWR · 중복 입력 거부 · 유니버스 밖 종목 ·
                  주문가능현금 초과 · plan/execute 전 누락 안내
+  9. 실행 시점 안내 — 첫/마지막 거래일 판정(휴장일 반영) · 간격 20일 미만 / 45일 초과 · 같은 달 재실행 제외 ·
+                 시각 안내 없음
 
 실행: `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m scripts._test_rebalance`
 """
@@ -800,6 +802,57 @@ notes_some = cli.dividend_notes(L_run_v)
 check("안내: 지난 실행 이후 기록만 보인다", "1건" in notes_some[0] and "41,000원" in notes_some[0] and "7,000" not in notes_some[0],
       notes_some[0][:80])
 check("이력 없으면 원장 생성일 기준", lg.last_run_date(lg.new_ledger(1, rs.STATIC, today=date(2026, 12, 1))) == "2026-12-01")
+
+# ── 9. 실행 시점 안내 ─────────────────────────────────────────────────────────
+print("── 9. 실행 시점 안내 ──")
+HOLIDAYS = {date(2026, 12, 25), date(2026, 12, 31), date(2027, 1, 1)}     # KIS 달력 실조회와 같은 연말연시
+
+
+def fake_open(d):
+    return d.weekday() < 5 and d not in HOLIDAYS
+
+
+pos = lambda y, m, d_: ex.month_position(date(y, m, d_), fake_open)
+check("11-30(월) = 11월 마지막 거래일", pos(2026, 11, 30) == (False, True))
+check("12-01(화) = 12월 첫 거래일", pos(2026, 12, 1) == (True, False))
+check("12-30(수) = 마지막 거래일 (12-31 연말 휴장)", pos(2026, 12, 30) == (False, True))
+check("1-04(월) = 첫 거래일 (1-01 휴장 · 주말)", pos(2027, 1, 4) == (True, False))
+check("1-29(금) = 마지막 거래일 (뒤가 주말)", pos(2027, 1, 29) == (False, True))
+check("1-15 = 어느 쪽도 아님", pos(2027, 1, 15) == (False, False))
+
+
+def ran(day, status=lg.STATUS_COMPLETE):
+    return lg.record_run(lg.new_ledger(3e6, rs.IVOL_TREND, today=date(2026, 11, 23)), today=day, status=status,
+                         equity_before=3e6, weights={}, trades=[], weight_error=0.0)
+
+
+def notes_at(ledger, y, m, d_, hh=9, mm=6):
+    return cli.timing_notes(ledger, datetime(y, m, d_, hh, mm), open_day=fake_open)
+
+
+has = lambda ns, word: any(word in n for n in ns)
+fresh = lg.new_ledger(3e6, rs.IVOL_TREND, today=date(2026, 11, 23))
+check("첫 실행(이력 없음) · 월말 09:06 → 안내 없음", notes_at(fresh, 2026, 11, 30) == [], f"{notes_at(fresh, 2026, 11, 30)}")
+n = notes_at(ran(date(2026, 11, 30)), 2026, 12, 30)
+check("월말 → 다음 월말(30일 · 12-30) → 안내 없음 · 시각 안내 없음", n == [], f"{n}")
+n = notes_at(ran(date(2026, 11, 30)), 2026, 12, 1)
+check("11-30 → 12-01 (1일) → 간격 짧음 안내만", len(n) == 1 and has(n, "1일 — 간격이 짧다"), f"{n}")
+n = notes_at(ran(date(2026, 12, 1)), 2027, 1, 29)
+check("12-01 → 1-29 (59일) → 건너뜀 안내만", len(n) == 1 and has(n, "59일 — 한 달 이상 건너뛴"), f"{n}")
+n = notes_at(ran(date(2026, 12, 15)), 2027, 1, 15)
+check("월 중순 → 월 중순 (31일) → 시점 고정 권장만", len(n) == 1 and has(n, "첫 거래일도 마지막 거래일도 아니다"), f"{n}")
+n = notes_at(ran(date(2026, 12, 30), lg.STATUS_INCOMPLETE), 2026, 12, 30, 14, 0)
+check("같은 달 미완료 재실행(0일) → 간격 안내 없음", n == [], f"{n}")
+check("run_gap: 같은 달 → None · 이력 없음 → None",
+      lg.run_gap(ran(date(2026, 12, 1)), date(2026, 12, 20)) is None and lg.run_gap(fresh, date(2026, 12, 1)) is None)
+base = ran(date(2026, 11, 30))
+for days, word in ((19, "간격이 짧다"), (20, None), (45, None), (46, "건너뛴")):
+    d_ = date(2026, 11, 30) + timedelta(days=days)
+    n = cli.timing_notes(base, datetime(d_.year, d_.month, d_.day, 10, 0), open_day=fake_open)
+    got = [w for w in ("간격이 짧다", "건너뛴") if has(n, w)]
+    check(f"간격 경계 {days}일 → {word or '간격 안내 없음'}", got == ([word] if word else []), f"{got}")
+check("09:30~10:30 밖이어도 시각 안내 없음 (D4: 장중 아무 때나)",
+      notes_at(ran(date(2026, 11, 30)), 2026, 12, 30, 14, 50) == [])
 
 print()
 if fails:

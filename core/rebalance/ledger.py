@@ -241,6 +241,23 @@ def last_run_date(ledger: dict[str, Any]) -> str:
     return hist[-1].get("date", "") if hist else str(ledger.get("created") or "")
 
 
+def run_gap(ledger: dict[str, Any], today: date) -> tuple[date, int] | None:
+    """(지난 실행일, 오늘까지 달력 일수). 실행 이력이 없거나 **같은 달**이면 None.
+
+    같은 달이면 미완료를 이어서 하는 재실행이다(완료면 `run_block_reason` 이 막는다) — 간격을 따질 대상이 아니다.
+    """
+    hist = ledger.get("history") or []
+    if not hist:
+        return None
+    try:
+        last = date.fromisoformat(str(hist[-1].get("date")))
+    except (TypeError, ValueError):
+        return None
+    if month_of(last) == month_of(today):
+        return None
+    return last, (today - last).days
+
+
 def dividends_since(ledger: dict[str, Any], since: str) -> list[dict]:
     return [d for d in dividends(ledger) if str(d.get("date", "")) >= since]
 

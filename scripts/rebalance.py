@@ -20,7 +20,6 @@ from datetime import date, datetime
 import config
 from core import kis_api as api
 from core.logger import log
-from core.market_calendar import is_open_day
 from core.rebalance import executor as ex
 from core.rebalance import ledger as lg
 from core.rebalance import strategy as rs
@@ -97,15 +96,33 @@ def dividend_notes(ledger: dict) -> list[str]:
             f"`dividend --amount <세후 실수령액> --code <종목>` 으로 기록한 뒤 실행한다"]
 
 
-def timing_notes(now: datetime) -> list[str]:
-    """권장 실행일 · 시각(D4: 첫 거래일 09:30~10:30)에서 벗어나면 안내. 막지는 않는다."""
+def timing_notes(ledger: dict, now: datetime, open_day=None) -> list[str]:
+    """실행 시점 안내 — 막지는 않는다. 중요한 건 '매달 한 번, 간격 한 달 안팎' 이다.
+
+    그달 안의 날짜(첫 거래일 · 마지막 거래일 · 며칠 늦게)는 성과 차이가 잡음 수준이었지만(Sharpe 1.19~1.33),
+    달을 건너뛰면 200일선 판정이 늦어진다(2개월 주기: A 의 MDD -9.1% → -13.0%). 스크립트는 같은 달 두 번만
+    막으므로 11-30 → 12-01(1일) · 12-01 → 1-29(59일) 같은 간격은 여기서 알린다. 실행 시점을 월초나 월말 한쪽으로
+    고정하면 간격이 저절로 한 달 안팎이 된다.
+
+    Args:
+        open_day: 개장일 판정 함수(테스트용). 기본은 `is_open_day`.
+    """
     notes = []
-    earlier = [date(now.year, now.month, d) for d in range(1, now.day)]
-    if any(is_open_day(d) for d in earlier):
-        notes.append("이번 달 첫 거래일이 아니다 — 백테스트는 월말 종가 → 다음 날 적용(며칠 늦는 것은 허용)")
-    if not ex.in_window(now, config.REBALANCE_RECOMMENDED_WINDOW):
-        lo, hi = config.REBALANCE_RECOMMENDED_WINDOW
-        notes.append(f"권장 실행 시각 {lo}~{hi} 밖이다")
+    today = now.date()
+    gap = lg.run_gap(ledger, today)
+    if gap:
+        last, days = gap
+        lo, hi = config.REBALANCE_INTERVAL_DAYS
+        if days < lo:
+            notes.append(f"지난 실행 {last} 후 {days}일 — 간격이 짧다(거의 같은 리밸런싱을 반복한다). "
+                         f"실행 시점을 월초 또는 월말 한쪽으로 고정하면 간격이 한 달 안팎이 된다")
+        elif days > hi:
+            notes.append(f"지난 실행 {last} 후 {days}일 — 한 달 이상 건너뛴 셈이다(그만큼 200일선 판정이 늦었다). "
+                         f"오늘 실행하고, 다음부터는 매달 같은 시점으로")
+    first, last_day = ex.month_position(today, open_day)
+    if not (first or last_day):
+        notes.append("오늘은 이달 첫 거래일도 마지막 거래일도 아니다 — 그대로 실행해도 되지만(그달 안 날짜 차이는 "
+                     "잡음 수준), 매달 같은 시점(첫 거래일 또는 마지막 거래일)으로 고정하는 것을 권한다")
     return notes
 
 
@@ -267,7 +284,7 @@ def cmd_plan(args) -> int:
         print_blockers(b)
         if m:
             print(f"  ℹ️  지금 execute 하면 거부된다: {m} (호가가 장중 값이 아닐 수 있다)")
-    for n in timing_notes(now) + dividend_notes(snap.ledger):
+    for n in timing_notes(snap.ledger, now) + dividend_notes(snap.ledger):
         print(f"  ℹ️  {n}")
     print("\n(dry-run — 주문 없음)")
     return 0
@@ -285,7 +302,7 @@ def cmd_execute(args) -> int:
             print("\n■ 실행 거부")
             print_blockers(b)
             return 1
-        for n in timing_notes(now) + dividend_notes(snap.ledger):
+        for n in timing_notes(snap.ledger, now) + dividend_notes(snap.ledger):
             print(f"  ℹ️  {n}")
         mode = "모의투자" if config.IS_MOCK else "🔴 실전투자"
         answer = input(f"\n[{mode}] 위 계획대로 주문할까요? 매도 → 매수 계획 재계산 → 매수 순서입니다. (y/N) ").strip()
