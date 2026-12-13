@@ -978,6 +978,74 @@ def get_order_execution(
     }
 
 
+_FILLS_PAGE_ROWS = 100
+
+
+def get_daily_fills(stock_code: str, start: str, end: str) -> list[dict]:
+    """`start`~`end`(YYYYMMDD) 에 **체결된** 이 종목 주문 목록 — 조회 전용 (`inquire-daily-ccld`).
+
+    `get_order_execution` 이 주문번호 하나를 찾는다면, 이건 사람이 앱에서 낸 주문까지 구간으로
+    모은다(겨울 보유 슬리브 원장의 자동 수집용). 주문 단위 행이라 부분 체결은 `체결수량` 에 합산돼
+    있고, 일반 주문은 당일 유효라 그날 장이 끝나면 값이 확정된다.
+
+    KIS 는 최근 3개월만 준다(TTTC8001R). 한 쪽 100행을 넘으면 연속 조회가 필요한데 `_request` 가
+    연속 키를 돌려주지 않으므로 **잘린 결과를 쓰지 않고 예외**를 낸다 — 한 종목 · 3개월 이내라
+    주 1회 매매로는 닿지 않는 크기다. 제비용(`prsm_tlex_smtl`)은 ETF 에서 0 으로 와(2026-12-06
+    실측) 돌려주지 않는다.
+
+    Returns:
+        [{date, odno, side("buy"|"sell"), qty, amount, avg}] — 체결수량 > 0 인 행만, 주문일 · 주문번호 순.
+    """
+    url = f"{BASE_URL}/uapi/domestic-stock/v1/trading/inquire-daily-ccld"
+    tr_id = "VTTC8001R" if IS_MOCK else "TTTC8001R"
+    data = _request("GET", url, tr_id, params={
+        "CANO": ACCT_PREFIX,
+        "ACNT_PRDT_CD": ACCT_SUFFIX,
+        "INQR_STRT_DT": start,
+        "INQR_END_DT": end,
+        "SLL_BUY_DVSN_CD": "00",    # 매도 · 매수 전체
+        "INQR_DVSN": "01",          # 정순
+        "PDNO": stock_code,
+        "CCLD_DVSN": "01",          # 체결된 주문만
+        "ORD_GNO_BRNO": "",
+        "ODNO": "",
+        "INQR_DVSN_3": "00",
+        "INQR_DVSN_1": "",
+        "CTX_AREA_FK100": "",
+        "CTX_AREA_NK100": "",
+    })
+    rows = data.get("output1", []) or []
+    if len(rows) >= _FILLS_PAGE_ROWS:
+        raise KisApiError(f"체결 내역이 한 쪽({_FILLS_PAGE_ROWS}행)을 넘는다 — 구간을 줄여 다시 조회해야 한다 "
+                          f"({stock_code} {start}~{end})")
+    return parse_fill_rows(rows, stock_code)
+
+
+def parse_fill_rows(rows: list[dict], stock_code: str) -> list[dict]:
+    """`inquire-daily-ccld` 행 → 체결 dict. 다른 종목 · 체결 0 · 알 수 없는 매매구분은 버린다."""
+    def _f(row: dict, key: str) -> float:
+        try:
+            return float(row.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    out = []
+    for r in rows:
+        side = {"01": "sell", "02": "buy"}.get(str(r.get("sll_buy_dvsn_cd", "")))
+        qty = int(_f(r, "tot_ccld_qty"))
+        if str(r.get("pdno", "")) != stock_code or side is None or qty <= 0:
+            continue
+        out.append({
+            "date": str(r.get("ord_dt", "")),
+            "odno": str(r.get("odno", "")),
+            "side": side,
+            "qty": qty,
+            "amount": _f(r, "tot_ccld_amt"),
+            "avg": _f(r, "avg_prvs"),
+        })
+    return sorted(out, key=lambda f: (f["date"], f["odno"]))
+
+
 def sell_market_order(stock_code, qty):
     """시장가 매도 주문"""
     url = f"{BASE_URL}/uapi/domestic-stock/v1/trading/order-cash"
